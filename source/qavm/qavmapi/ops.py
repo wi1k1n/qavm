@@ -77,7 +77,14 @@ def PathState(path: Path | str) -> str:
 	return 'dir' if os.path.isdir(path) else 'file'
 
 def SamePath(a: Path | str, b: Path | str) -> bool:
-	return os.path.normcase(os.path.normpath(os.path.abspath(str(a)))) == os.path.normcase(os.path.normpath(os.path.abspath(str(b))))
+	""" Whether two paths name the same location (also across 8.3 short names / links on the way). """
+	normA, normB = os.path.normcase(os.path.normpath(os.path.abspath(str(a)))), os.path.normcase(os.path.normpath(os.path.abspath(str(b))))
+	if normA == normB:
+		return True
+	try:
+		return os.path.normcase(os.path.realpath(normA)) == os.path.normcase(os.path.realpath(normB))
+	except (OSError, ValueError):
+		return False
 
 def _removeLink(path: str) -> None:
 	if LinkKind(path) in ('junction', 'symlink_dir') and _IS_WINDOWS:
