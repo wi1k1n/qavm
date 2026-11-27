@@ -59,6 +59,30 @@ def PanelKindOfViewUID(viewUID: str) -> Optional[str]:
 def MakeNodeID() -> str:
 	return uuid.uuid4().hex[:12]
 
+def GetViewDisplayName(viewUID: str, pluginManager: PluginManager) -> str:
+	""" A human readable name of a view, e.g. 'Redshift Table' (+ the view ID if the software has several views of
+	that kind). Doesn't instantiate the view builder. """
+	kind: Optional[str] = PanelKindOfViewUID(viewUID)
+	plugin: QAVMPlugin | None = pluginManager.GetPlugin(viewUID)
+	swHandler: SoftwareHandler | None = plugin.GetSoftwareHandler(viewUID) if plugin else None
+	if swHandler is None or kind is None:
+		return viewUID
+	name: str = f'{swHandler.GetName()} {kind.capitalize()}'
+	viewsOfKind = {'table': swHandler.GetTableBuilderClasses, 'tiles': swHandler.GetTileBuilderClasses,
+				'custom': swHandler.GetCustomViewClasses}[kind]()
+	if len(viewsOfKind) > 1:
+		name += f' ({UID.DataPathGetLastPart(viewUID)})'
+	return name
+
+def GetAvailableViewUIDs(swHandler: SoftwareHandler) -> list[str]:
+	""" All view UIDs a software provides (tables, tiles, custom views). """
+	prefix: str = f'{swHandler.pluginID}#{swHandler.GetID()}#'
+	dataPaths = list(swHandler.GetTableBuilderClasses()) + list(swHandler.GetTileBuilderClasses()) + list(swHandler.GetCustomViewClasses())
+	return [prefix + dataPath for dataPath in dataPaths]
+
+def GetAvailableMenuItemUIDs(swHandler: SoftwareHandler) -> list[str]:
+	return [f'{swHandler.pluginID}#{swHandler.GetID()}#{key}' for key in swHandler.GetMenuItems()]
+
 ##############################################################################
 ################################ Layout nodes ################################
 ##############################################################################
@@ -394,6 +418,36 @@ class WorkspaceManager:
 		if not workspace.IsTemplate():
 			return workspace
 		return self.Duplicate(workspace)
+
+	def CreateEditableCopy(self, original: Optional[Workspace]) -> Workspace:
+		""" Returns a (not yet stored) working copy for an editor: of a user workspace (same UID), of a template (new UID
+		and name), or a new empty workspace (original None). Store it with CommitEdited(). """
+		if original is None:
+			return Workspace(MakeUserUID(), self._uniqueName('New workspace'), [], None, ORIGIN_USER)
+		if original.IsTemplate():
+			return original.Clone(MakeUserUID(), self._uniqueName(f'{original.GetName()} (copy)'))
+		return original.Clone(original.GetUID(), original.GetName())
+
+	def CommitEdited(self, original: Optional[Workspace], edited: Workspace) -> Workspace:
+		""" Stores a workspace edited from CreateEditableCopy(original): replaces the user workspace it was made from,
+		or adds it as a new user workspace (for a template, the template's UI state is copied along). """
+		edited.origin = ORIGIN_USER
+		edited._ensureUniqueIDs()
+		if original is not None and not original.IsTemplate() and original.GetUID() in self.userWorkspaces:
+			edited.uid = original.GetUID()
+			self.userWorkspaces[edited.uid] = edited  # keeps its position
+			self.Save()
+			return edited
+		if not edited.GetUID().startswith(UID_PREFIX_USER) or edited.GetUID() in self.userWorkspaces:
+			edited.uid = MakeUserUID()
+		self.AddUserWorkspace(edited)
+		if original is not None and original.IsTemplate():
+			edited.templateUID = original.GetUID()
+			self.Save()
+			if state := self.qavmSettings.GetWorkspaceState(original.GetUID()):
+				self.qavmSettings.SetWorkspaceState(edited.GetUID(), copy.deepcopy(state))
+				self.qavmSettings.Save()
+		return edited
 
 	def Rename(self, uid: str, name: str) -> bool:
 		workspace: Workspace | None = self.userWorkspaces.get(uid)

@@ -23,6 +23,15 @@ class DialogsManager:
 		app.SetWorkspace(workspace)
 		self.GetMainWindow().show()
 
+	def ReloadWorkspace(self, workspace: Workspace):
+		""" Re-opens the main window for the (edited) workspace. Already scanned softwares are not rescanned. """
+		app = QApplication.instance()
+		app.GetSettingsManager().GetQAVMSettings().SetWorkspaceLastUID(workspace.GetUID())
+		app.GetSettingsManager().GetQAVMSettings().Save()
+		self.ResetPreferencesWindow()
+		self.ResetMainWindow()
+		self.ShowWorkspace(workspace)
+
 	def ShowWorkspaceManager(self):
 		self.ResetPreferencesWindow()
 		self.ResetMainWindow()

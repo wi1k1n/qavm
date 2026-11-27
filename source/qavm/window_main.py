@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import (
 	QMainWindow, QWidget, QLabel, QTabWidget, QScrollArea, QStatusBar, QTableWidgetItem, QTableWidget,
 	QHeaderView, QMenu, QMenuBar, QStyledItemDelegate, QApplication, QAbstractItemView, QMessageBox,
 	QDialog, QVBoxLayout, QTextBrowser, QDialogButtonBox, QLineEdit, QHBoxLayout,
-	QSizePolicy, QTableView, QTableWidgetSelectionRange, QDockWidget, QSplitter,
+	QSizePolicy, QTableView, QTableWidgetSelectionRange, QDockWidget, QSplitter, QInputDialog, QColorDialog,
 )
 
 from qavm.manager_plugin import PluginManager, SoftwareHandler, UID, QAVMPlugin
@@ -27,6 +27,7 @@ from qavm.widget_table import MyTableWidget
 from qavm.window_tag_palette import TagsPaletteWidget
 from qavm.widget_busy_overlay import BusyOverlay
 from qavm.manager_scan import ScanController
+from qavm.window_workspace_editor import WorkspaceEditorDialog
 
 from qavm.qavmapi import (
 	BaseDescriptor, BaseSettings, BaseTileBuilder, BaseTableBuilder,
@@ -110,6 +111,7 @@ class _ViewsBuildState:
 		self.tasks: list[tuple[str, Iterator[tuple[int, int]]]] = []  # (view title, populate generator)
 		self.current: Iterator[tuple[int, int]] | None = None
 		self.currentTitle: str = ''
+		self.defaultTitles: dict[str, str] = {}  # page ID -> title derived from its views (used when it has no own title)
 
 class MainWindow(QMainWindow):
 	def __init__(self, parent: QWidget | None = None) -> None:
@@ -125,10 +127,8 @@ class MainWindow(QMainWindow):
 
 		workspace: Workspace = app.GetWorkspace()
 		self.workspaceUID: str = workspace.GetUID()
-		swHandlers, _ = workspace.GetSourceSoftwareHandlers()
-		swTitle: str = ', '.join([f'{sw.GetName()}' for sw in swHandlers])[:50]
-
-		self.setWindowTitle(f'QAVM {GetQAVMVersionVariant()} - [{swTitle}]')
+		self._pageDefaultTitles: dict[str, str] = {}
+		self._updateWindowTitle()
 		self.resize(1420, 840)
 		self.setMinimumSize(350, 250)
 
@@ -182,6 +182,13 @@ class MainWindow(QMainWindow):
 		self.actionRescan.setShortcut("Ctrl+F5")
 		self.actionRescan.triggered.connect(self._rescanSoftware)
 
+		self.actionEditWorkspace = QAction("&Edit Workspace...", self)
+		self.actionEditWorkspace.setToolTip('Compose the pages (tabs) of this workspace. Presets are copied into your own workspace.')
+		self.actionEditWorkspace.triggered.connect(self._editWorkspace)
+
+		self.actionSaveWorkspaceAs = QAction("Save Workspace &As...", self)
+		self.actionSaveWorkspaceAs.triggered.connect(self._saveWorkspaceAs)
+
 		self.actionAbout = QAction("&About", self)
 		self.actionAbout.triggered.connect(self._showAboutDialog)
 
@@ -194,6 +201,8 @@ class MainWindow(QMainWindow):
 		
 		fileMenu: QMenu = QMenu("&File", self)
 		fileMenu.addAction(self.actionPluginSelection)
+		fileMenu.addAction(self.actionEditWorkspace)
+		fileMenu.addAction(self.actionSaveWorkspaceAs)
 		fileMenu.addAction(self.actionRescan)
 		fileMenu.addSeparator()
 		fileMenu.addAction(self.actionPrefs)
@@ -276,6 +285,7 @@ class MainWindow(QMainWindow):
 			if widget is None:
 				logger.warning(f'Page "{page.title or page.id}" of workspace {workspace.GetUID()} has no available views, skipping it')
 				continue
+			state.defaultTitles[page.id] = defaultTitle or page.id
 			state.tabsWidget.addTabWithUid(widget, page.title or defaultTitle or page.id, page.id)
 			if page.color:
 				state.tabsWidget.setTabColorByUid(page.id, page.color)
@@ -338,6 +348,8 @@ class MainWindow(QMainWindow):
 
 			self.tabsWidget = state.tabsWidget
 			self.tableWidgets = state.tableWidgets
+			self._pageDefaultTitles = state.defaultTitles
+			self._setupTabContextMenu(self.tabsWidget)
 			if self.tableWidgets:
 				self.tableWidget = self.tableWidgets[-1]
 			self.setCentralWidget(self.tabsWidget)
@@ -760,6 +772,143 @@ class MainWindow(QMainWindow):
 		scrollWidget.setWidget(widget)
 		return scrollWidget
 	
+	def _updateWindowTitle(self):
+		workspace: Workspace = QApplication.instance().GetWorkspace()
+		swHandlers, _ = workspace.GetSourceSoftwareHandlers()
+		swTitle: str = ', '.join([f'{sw.GetName()}' for sw in swHandlers])[:50]
+		name: str = workspace.GetName()
+		title: str = f'{name} [{swTitle}]' if name and name != swTitle else f'[{swTitle}]'
+		self.setWindowTitle(f'QAVM {GetQAVMVersionVariant()} - {title}')
+
+	# ##################################################################
+	# ####################### Workspace editing ########################
+	# ##################################################################
+	def _setupTabContextMenu(self, tabsWidget: MyTabWidget):
+		tabBar = tabsWidget.tabBar()
+		tabBar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+		tabBar.customContextMenuRequested.connect(self._showTabContextMenu)
+
+	def _showTabContextMenu(self, pos: QPoint):
+		if self._busy:
+			return
+		index: int = self.tabsWidget.tabBar().tabAt(pos)
+		pageID: str = self.tabsWidget.uidAt(index) if index >= 0 else ''
+		workspace: Workspace = QApplication.instance().GetWorkspace()
+		page: Page | None = workspace.GetPage(pageID) if pageID else None
+
+		menu = QMenu(self)
+		if page is not None:
+			menu.addAction('Rename Tab...', partial(self._renamePage, pageID))
+			menu.addAction('Tab Color...', partial(self._choosePageColor, pageID))
+			resetColorAction = menu.addAction('Default Tab Color', partial(self._setPageColor, pageID, ''))
+			resetColorAction.setEnabled(bool(page.color))
+			removeAction = menu.addAction('Remove Tab', partial(self._removePage, pageID))
+			removeAction.setEnabled(len(workspace.GetPages()) > 1)
+			menu.addSeparator()
+		menu.addAction(self.actionEditWorkspace)
+		menu.addAction(self.actionSaveWorkspaceAs)
+		if workspace.IsTemplate():
+			menu.addSeparator()
+			note = menu.addAction(f'"{workspace.GetName()}" is a preset: changes create your own copy')
+			note.setEnabled(False)
+		menu.exec(self.tabsWidget.tabBar().mapToGlobal(pos))
+
+	def _editableWorkspace(self) -> Workspace:
+		""" Copy-on-write: returns the current workspace if it is a user workspace, otherwise switches to a new user
+		copy of it (same pages, UI state copied) and returns that. """
+		app = QApplication.instance()
+		workspace: Workspace = app.GetWorkspace()
+		editable: Workspace = app.GetWorkspaceManager().EnsureEditable(workspace)
+		if editable is not workspace:
+			app.SetWorkspace(editable)
+			self.workspaceUID = editable.GetUID()
+			self.qavmSettings.SetWorkspaceLastUID(editable.GetUID())
+			self.qavmSettings.Save()
+			self._updateWindowTitle()
+			self.statusBar.showMessage(f'"{workspace.GetName()}" is a preset, your changes are saved in your own workspace "{editable.GetName()}"', 10000)
+		return editable
+
+	def _renamePage(self, pageID: str):
+		widget: QWidget | None = self.tabsWidget.getTabByUid(pageID)
+		page: Page | None = QApplication.instance().GetWorkspace().GetPage(pageID)
+		if widget is None or page is None:
+			return
+		defaultTitle: str = self._pageDefaultTitles.get(pageID, '')
+		text, ok = QInputDialog.getText(self, 'Rename Tab', f'Tab title (empty: "{defaultTitle}"):', text=page.title or defaultTitle)
+		if not ok:
+			return
+		title: str = text.strip()
+		if title == defaultTitle:
+			title = ''
+		page = self._editableWorkspace().GetPage(pageID)
+		page.title = title
+		QApplication.instance().GetWorkspaceManager().Save()
+		self.tabsWidget.setTabText(self.tabsWidget.indexOf(widget), title or defaultTitle)
+
+	def _choosePageColor(self, pageID: str):
+		page: Page | None = QApplication.instance().GetWorkspace().GetPage(pageID)
+		if page is None:
+			return
+		color: QColor = QColorDialog.getColor(QColor(page.color) if page.color else QColor('#4fc3f7'), self, 'Tab Color')
+		if color.isValid():
+			self._setPageColor(pageID, color.name())
+
+	def _setPageColor(self, pageID: str, color: str):
+		if (page := self._editableWorkspace().GetPage(pageID)) is None:
+			return
+		page.color = color
+		QApplication.instance().GetWorkspaceManager().Save()
+		self.tabsWidget.setTabColorByUid(pageID, color)
+
+	def _removePage(self, pageID: str):
+		widget: QWidget | None = self.tabsWidget.getTabByUid(pageID)
+		workspace: Workspace = self._editableWorkspace()
+		page: Page | None = workspace.GetPage(pageID)
+		if page is None or widget is None or len(workspace.GetPages()) <= 1:
+			return
+		workspace.pages.remove(page)
+		QApplication.instance().GetWorkspaceManager().Save()
+		self.tableWidgets = [t for t in self.tableWidgets if t is not widget and not widget.isAncestorOf(t)]
+		if getattr(self, 'tableWidget', None) is not None and self.tableWidget not in self.tableWidgets:
+			self.tableWidget = self.tableWidgets[-1] if self.tableWidgets else None
+		self.tabsWidget.removeTabByUid(pageID)
+		widget.deleteLater()
+
+	def _editWorkspace(self):
+		if self._busy:
+			return
+		app = QApplication.instance()
+		workspaceManager = app.GetWorkspaceManager()
+		original: Workspace = app.GetWorkspace()
+		working: Workspace = workspaceManager.CreateEditableCopy(original)
+		title: str = f'Customize "{original.GetName()}" (saved as your own workspace)' if original.IsTemplate() else 'Edit Workspace'
+		editor = WorkspaceEditorDialog(working, self.pluginManager, self, title)
+		if editor.exec() != QDialog.DialogCode.Accepted:
+			return
+		self._persistTableViewStates()  # the edited workspace keeps the table states of its panels
+		self.qavmSettings.Save()
+		stored: Workspace = workspaceManager.CommitEdited(original, working)
+		QTimer.singleShot(0, partial(self.dialogsManager.ReloadWorkspace, stored))  # rebuilds this window
+
+	def _saveWorkspaceAs(self):
+		if self._busy:
+			return
+		app = QApplication.instance()
+		workspaceManager = app.GetWorkspaceManager()
+		original: Workspace = app.GetWorkspace()
+		suggested: str = workspaceManager.CreateEditableCopy(original).GetName() if original.IsTemplate() else f'{original.GetName()} (copy)'
+		name, ok = QInputDialog.getText(self, 'Save Workspace As', 'Name of the new workspace:', text=suggested)
+		if not ok or not name.strip():
+			return
+		self._persistTableViewStates()
+		copyWorkspace: Workspace = workspaceManager.Duplicate(original, name.strip())
+		app.SetWorkspace(copyWorkspace)
+		self.workspaceUID = copyWorkspace.GetUID()
+		self.qavmSettings.SetWorkspaceLastUID(copyWorkspace.GetUID())
+		self.qavmSettings.Save()
+		self._updateWindowTitle()
+		self.statusBar.showMessage(f'Saved as "{copyWorkspace.GetName()}"', 5000)
+
 	def _switchToPluginSelection(self, swUID: str = ''):
 		app = QApplication.instance()
 		app.SetWorkspace(Workspace())  # reset the workspace to force workspace manager dialog
