@@ -20,6 +20,7 @@ from qavm.qavmapi.gui import TagBubblesFlowWidget
 from qavm.manager_plugin import SoftwareHandler
 from qavm.utils_gui import FlowLayout
 from qavm.utils_widgets import PopulateContextMenuTagsAndNotes, AssignTagUIDToDescriptorWithScopeCheck, TAG_MIME_TYPE, ShowDynamicContextMenu, CallBuilderGetContextMenu
+from qavm.joint_views import JointTileBuilder
 
 if TYPE_CHECKING:
 	from qavm.window_main import MainWindow
@@ -86,8 +87,14 @@ class TilesWidget(QWidget):
 		if desc is None:
 			event.ignore()
 			return
-		AssignTagUIDToDescriptorWithScopeCheck(desc, tagUID, self.swHandler.pluginID, self.swHandler.GetID(), self.viewUID, self)
+		AssignTagUIDToDescriptorWithScopeCheck(desc, tagUID, *self._tagsContext(desc), self)
 		event.acceptProposedAction()
+
+	def _tagsContext(self, desc: BaseDescriptor) -> tuple[str, str, str]:
+		""" (pluginID, softwareID, viewUID) the tags of the descriptor are scoped to: its own software/view in a joint view. """
+		if isinstance(self.tileBuilder, JointTileBuilder):
+			return self.tileBuilder.GetTagsContext(desc)
+		return self.swHandler.pluginID, self.swHandler.GetID(), self.viewUID
 
 	def _findDescriptorForChild(self, widget: QWidget | None) -> BaseDescriptor | None:
 		w = widget
@@ -102,7 +109,7 @@ class TilesWidget(QWidget):
 		tagUnderCursor: 'BaseTagImpl | None' = self._tagUnderCursor()
 		globalPos = QCursor.pos()
 		def populate(menu: QMenu) -> QMenu:
-			PopulateContextMenuTagsAndNotes(menu, desc, self.mainWindow, self, self.swHandler.pluginID, self.swHandler.GetID(), self.viewUID, tagUnderCursor)
+			PopulateContextMenuTagsAndNotes(menu, desc, self.mainWindow, self, *self._tagsContext(desc), tagUnderCursor)
 			return menu
 		def buildMenu(modifiers: Qt.KeyboardModifier) -> QMenu | None:
 			menu = CallBuilderGetContextMenu(self.tileBuilder, desc, modifiers)

@@ -74,6 +74,19 @@ def GetViewDisplayName(viewUID: str, pluginManager: PluginManager) -> str:
 		name += f' ({UID.DataPathGetLastPart(viewUID)})'
 	return name
 
+def GetPanelDisplayName(panel: 'PanelNode', pluginManager: PluginManager) -> str:
+	""" A human readable name of a panel's content: 'Revit Table', or 'Revit + Vectorworks Table' for joint views. """
+	if len(panel.sources) == 1:
+		return GetViewDisplayName(panel.sources[0], pluginManager)
+	names: list[str] = list()
+	for source in panel.sources:
+		plugin: QAVMPlugin | None = pluginManager.GetPlugin(source)
+		swHandler: SoftwareHandler | None = plugin.GetSoftwareHandler(source) if plugin else None
+		name: str = swHandler.GetName() if swHandler else source
+		if name not in names:
+			names.append(name)
+	return f'{" + ".join(names)} {panel.kind.capitalize()}'
+
 def GetAvailableViewUIDs(swHandler: SoftwareHandler) -> list[str]:
 	""" All view UIDs a software provides (tables, tiles, custom views). """
 	prefix: str = f'{swHandler.pluginID}#{swHandler.GetID()}#'

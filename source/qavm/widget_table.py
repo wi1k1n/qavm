@@ -26,6 +26,7 @@ from qavm.qavmapi.utils import PlatformMacOS, PlatformWindows, PlatformLinux
 from qavm.qavmapi.gui import TagBubblesFlowWidget, GetThemeData, IsThemeDark
 from qavm.utils_gui import FlowLayout
 from qavm.utils_widgets import PopulateContextMenuTagsAndNotes, AssignTagUIDToDescriptorWithScopeCheck, TAG_MIME_TYPE, ShowDynamicContextMenu, CallBuilderGetContextMenu
+from qavm.joint_views import JointTableBuilder
 from qavm.qavm_version import GetBuildVersion, GetPackageVersion, GetQAVMVersion, GetQAVMVersionVariant
 
 import qavm.logs as logs
@@ -365,8 +366,14 @@ class MyTableWidget(QTableWidget):
 			event.ignore()
 			return
 		desc: BaseDescriptor = self._descs[descIdx]
-		AssignTagUIDToDescriptorWithScopeCheck(desc, tagUID, self.swHandler.pluginID, self.swHandler.GetID(), self.viewUID, self)
+		AssignTagUIDToDescriptorWithScopeCheck(desc, tagUID, *self._tagsContext(desc), self)
 		event.acceptProposedAction()
+
+	def _tagsContext(self, desc: BaseDescriptor) -> tuple[str, str, str]:
+		""" (pluginID, softwareID, viewUID) the tags of the descriptor are scoped to: its own software/view in a joint table. """
+		if isinstance(self._tableBuilder, JointTableBuilder):
+			return self._tableBuilder.GetTagsContext(desc)
+		return self.swHandler.pluginID, self.swHandler.GetID(), self.viewUID
 
 	def _tagUnderCursor(self, viewportPos: QPoint) -> BaseTagImpl | None:
 		""" Returns the tag whose bubble is under `viewportPos` (the context-menu position), or None. """
@@ -514,7 +521,7 @@ class MyTableWidget(QTableWidget):
 				desc: BaseDescriptor = descs[descIdx]
 				tagUnderCursor: BaseTagImpl | None = self._tagUnderCursor(pos)
 				def populate(menu: QMenu) -> QMenu:
-					PopulateContextMenuTagsAndNotes(menu, desc, self.mainWindow, self, self.swHandler.pluginID, self.swHandler.GetID(), self.viewUID, tagUnderCursor)
+					PopulateContextMenuTagsAndNotes(menu, desc, self.mainWindow, self, *self._tagsContext(desc), tagUnderCursor)
 					return menu
 				def buildMenu(modifiers: Qt.KeyboardModifier) -> QMenu | None:
 					menu = CallBuilderGetContextMenu(tableBuilder, desc, modifiers)

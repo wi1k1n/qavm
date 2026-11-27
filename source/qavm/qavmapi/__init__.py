@@ -663,6 +663,29 @@ class BaseTileBuilder(BaseBuilder):
 		""" Creates a tile widget for the descriptor. """
 		return QLabel(str(descriptor.dirPath), parent)
 
+class TableColumnKey:
+	""" Standard semantic column keys (see TableColumnInfo.key). Columns with the same key are merged into one column
+	when tables of several softwares are shown as one joint table, so use these for the common columns. """
+	ICON = 'icon'
+	NAME = 'name'  # e.g. the folder name
+	VERSION = 'version'
+	DATE_INSTALLED = 'date_installed'
+	DATE_CREATED = 'date_created'
+	TAGS = 'tags'
+	NOTES = 'notes'
+	PATH = 'path'
+
+	# The title of a merged column whose tables title it differently (e.g. 'Note' / 'Notes')
+	TITLES: dict[str, str] = {
+		ICON: '', NAME: 'Folder name', VERSION: 'Version', DATE_INSTALLED: 'Installed date',
+		DATE_CREATED: 'Created date', TAGS: 'Tags', NOTES: 'Notes', PATH: 'Path',
+	}
+
+def GetTableColumnKey(info: 'TableColumnInfo') -> str:
+	""" The column's semantic key: its explicit key, or its normalized title ('Installed date' -> 'installed_date'). """
+	key: str = getattr(info, 'key', '') or ''
+	return key or '_'.join(str(info.title).strip().lower().split())
+
 class TableColumnInfo(object):
 	def __init__(self,
 			  title: str,
@@ -671,7 +694,8 @@ class TableColumnInfo(object):
 			  minWidth: int = 0,
 			  defaultWidth: int = 0,
 			  isResizable: bool = True,
-			  getFilterTargets: Optional[Callable[[BaseDescriptor], list]] = None
+			  getFilterTargets: Optional[Callable[[BaseDescriptor], list]] = None,
+			  key: str = '',
 			  ):
 		"""
 		- getFilterTargets: optional callback `getFilterTargets(desc) -> list` returning the filter targets
@@ -680,6 +704,9 @@ class TableColumnInfo(object):
 		  identity used for de-duplication and compliance checks (for string targets the string itself is
 		  the key). A descriptor stays visible under an active filter when any of its target keys is
 		  selected. When the callback is None the column is not filterable (the default).
+		- key: the semantic identity of the column (see TableColumnKey). When tables of several softwares are shown
+		  as one joint table, columns with the same key become one column. Defaults to the normalized title.
+		  (Plugins supporting older QAVM versions can set the `key` attribute after construction instead.)
 		"""
 		self.title = title
 		self.cellDataGetter = cellDataGetter
@@ -688,6 +715,7 @@ class TableColumnInfo(object):
 		self.defaultWidth = defaultWidth
 		self.isResizable = isResizable
 		self.getFilterTargets = getFilterTargets  # None -> column not filterable
+		self.key: str = key
 
 class BaseTableBuilder(BaseBuilder):
 	def GetItemDelegateClass(self) -> QStyledItemDelegate.__class__:

@@ -28,6 +28,7 @@ from qavm.window_tag_palette import TagsPaletteWidget
 from qavm.widget_busy_overlay import BusyOverlay
 from qavm.manager_scan import ScanController
 from qavm.window_workspace_editor import WorkspaceEditorDialog
+from qavm.joint_views import ViewSource, JointTableBuilder, JointTileBuilder
 
 from qavm.qavmapi import (
 	BaseDescriptor, BaseSettings, BaseTileBuilder, BaseTableBuilder,
@@ -360,25 +361,37 @@ class MainWindow(QMainWindow):
 		self._saveSettingsTimer.start()  # debounced: dragging emits many moves
 
 	def _createPanelWidget(self, state: '_ViewsBuildState', panel: PanelNode) -> tuple[QWidget | None, str]:
-		if not panel.sources:
-			return None, ''
-		if len(panel.sources) > 1:
-			logger.warning(f'Panel {panel.id}: multi-source panels are not supported yet, showing only {panel.sources[0]}')
-		viewUID: str = panel.sources[0]
-		plugin: QAVMPlugin | None = self.pluginManager.GetPlugin(viewUID)
-		swHandler: SoftwareHandler | None = plugin.GetSoftwareHandler(viewUID) if plugin else None
-		if swHandler is None:
-			logger.warning(f'Panel {panel.id}: software of view {viewUID} not found (plugin not loaded?)')
+		sources: list[ViewSource] = [source for source in (self._makeViewSource(panel.kind, viewUID) for viewUID in panel.sources) if source]
+		if not sources:
+			logger.warning(f'Panel {panel.id}: none of its views is available (plugin not loaded?): {panel.sources}')
 			return None, ''
 
 		widget, defaultTitle = None, ''
 		if panel.kind == 'table':
-			widget, defaultTitle = self._createTableView(state, swHandler, viewUID, panel.id)
+			widget, defaultTitle = self._createTableView(state, sources, panel.id)
 		elif panel.kind == 'tiles':
-			widget, defaultTitle = self._createTilesView(state, swHandler, viewUID)
+			widget, defaultTitle = self._createTilesView(state, sources)
 		elif panel.kind == 'custom':
-			widget, defaultTitle = self._createCustomView(state, swHandler, viewUID)
+			if len(sources) > 1:
+				logger.warning(f'Panel {panel.id}: custom views can not be joined, showing only {sources[0].viewUID}')
+			widget, defaultTitle = self._createCustomView(state, sources[0].swHandler, sources[0].viewUID)
 		return widget, panel.title or defaultTitle
+
+	def _makeViewSource(self, kind: str, viewUID: str) -> ViewSource | None:
+		""" Resolves a source view of a panel: its software, its builder (tables/tiles) and the descriptors it shows. """
+		plugin: QAVMPlugin | None = self.pluginManager.GetPlugin(viewUID)
+		swHandler: SoftwareHandler | None = plugin.GetSoftwareHandler(viewUID) if plugin else None
+		if swHandler is None:
+			logger.warning(f'Software of view {viewUID} not found (plugin not loaded?)')
+			return None
+		if kind == 'custom':
+			return ViewSource(swHandler, viewUID, None, [])
+		builderClass, baseClass = (swHandler.GetTableBuilderClass(viewUID), BaseTableBuilder) if kind == 'table' else (swHandler.GetTileBuilderClass(viewUID), BaseTileBuilder)
+		if builderClass is None or not issubclass(builderClass, baseClass):
+			logger.warning(f'View {viewUID} not found')
+			return None
+		builder = builderClass(swHandler.GetSettings(), self.descDataManager.GetDescriptorDataAccessor())
+		return ViewSource(swHandler, viewUID, builder, self._prepareDescriptors(swHandler, viewUID, builder))
 
 	def _installViews(self, state: '_ViewsBuildState'):
 		""" Replaces the current views with the freshly built ones. """
@@ -429,26 +442,26 @@ class MainWindow(QMainWindow):
 
 		return descs
 
-	def _createTilesView(self, state: '_ViewsBuildState', swHandler: SoftwareHandler, viewUID: str) -> tuple[QWidget | None, str]:
-		tileBuilderClass: Type[BaseTileBuilder] | None = swHandler.GetTileBuilderClass(viewUID)
-		if tileBuilderClass is None or not issubclass(tileBuilderClass, BaseTileBuilder):
-			return None, ''
-		tileBuilder: BaseTileBuilder = tileBuilderClass(swHandler.GetSettings(), self.descDataManager.GetDescriptorDataAccessor())
+	def _createTilesView(self, state: '_ViewsBuildState', sources: list[ViewSource]) -> tuple[QWidget | None, str]:
+		""" A tiles view of one source, or of several sources (joint tiles view). """
+		if len(sources) == 1:
+			tileBuilder, descs, title = sources[0].builder, sources[0].descs, sources[0].builder.GetName()
+		else:
+			tileBuilder = JointTileBuilder(sources)
+			descs, title = tileBuilder.GetDescriptors(), f'{tileBuilder.GetName()} Tiles'
 
-		descs: list[BaseDescriptor] = self._prepareDescriptors(swHandler, viewUID, tileBuilder)
+		tilesView: TilesWidget = TilesWidget(descs, tileBuilder, sources[0].swHandler, sources[0].viewUID, parent=self, deferPopulate=True)
+		state.tasks.append((title, tilesView.IterPopulate()))
+		return tilesView, title
 
-		tilesView: TilesWidget = TilesWidget(descs, tileBuilder, swHandler, viewUID, parent=self, deferPopulate=True)
-		state.tasks.append((tileBuilder.GetName(), tilesView.IterPopulate()))
-		return tilesView, tileBuilder.GetName()
-
-	def _createTableView(self, state: '_ViewsBuildState', swHandler: SoftwareHandler, viewUID: str, panelID: str) -> tuple[QWidget | None, str]:
-		tableBuilderClass: Type[BaseTableBuilder] | None = swHandler.GetTableBuilderClass(viewUID)
-		if tableBuilderClass is None or not issubclass(tableBuilderClass, BaseTableBuilder):
-			return None, ''
-
-		tableBuilder: BaseTableBuilder = tableBuilderClass(swHandler.GetSettings(), self.descDataManager.GetDescriptorDataAccessor())
-
-		descs: list[BaseDescriptor] = self._prepareDescriptors(swHandler, viewUID, tableBuilder)
+	def _createTableView(self, state: '_ViewsBuildState', sources: list[ViewSource], panelID: str) -> tuple[QWidget | None, str]:
+		""" A table of one source, or of several sources (joint table, columns merged by their key). """
+		if len(sources) == 1:
+			tableBuilder, descs, title = sources[0].builder, sources[0].descs, sources[0].builder.GetName()
+		else:
+			tableBuilder = JointTableBuilder(sources)
+			descs, title = tableBuilder.GetDescriptors(), f'{tableBuilder.GetName()} Table'
+		swHandler, viewUID = sources[0].swHandler, sources[0].viewUID
 
 		tableWidget: MyTableWidget = MyTableWidget(descs, tableBuilder, swHandler, viewUID, parent=self, deferPopulate=True)
 		tableWidget.panelID = panelID  # the persisted table state (sorting, widths, ...) is keyed by the panel
@@ -460,8 +473,8 @@ class MainWindow(QMainWindow):
 			savedState: dict = self.qavmSettings.GetWorkspaceTableViewState(self.workspaceUID, panelID)
 			if savedState:
 				tableWidget.ApplyViewState(savedState)
-		state.tasks.append((tableBuilder.GetName(), populate()))
-		return tableWidget, tableBuilder.GetName()
+		state.tasks.append((title, populate()))
+		return tableWidget, title
 
 	def _createCustomView(self, state: '_ViewsBuildState', swHandler: SoftwareHandler, viewUID: str) -> tuple[QWidget | None, str]:
 		customViewClass: Type[BaseCustomView] | None = swHandler.GetCustomViewClass(viewUID)
