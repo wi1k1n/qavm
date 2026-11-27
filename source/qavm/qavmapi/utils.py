@@ -1,7 +1,9 @@
-import os, platform, json, hashlib, subprocess, sys
+import os, platform, json, hashlib, subprocess, sys, logging
 import zipfile, shutil, tempfile, ctypes
 from pathlib import Path
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 def PlatformWindows():
 	return platform.system() == 'Windows'
