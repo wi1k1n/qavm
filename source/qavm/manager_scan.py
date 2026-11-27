@@ -54,7 +54,10 @@ def BuildScanJobs(swHandlers: list['SoftwareHandler'], settingsManager) -> list[
 	""" Must be called on the GUI thread: reads the (evaluated) search options of each software. """
 	jobs: list[ScanJob] = list()
 	for swHandler in swHandlers:
-		softwareSettings: SoftwareBaseSettings = settingsManager.GetSoftwareSettings(swHandler)
+		softwareSettings: SoftwareBaseSettings | None = settingsManager.GetSoftwareSettings(swHandler)
+		if softwareSettings is None:
+			logger.error(f'Settings of software {swHandler.pluginID}#{swHandler.GetID()} are not loaded, skipping its scan')
+			continue
 		searchPaths: list[Path] = softwareSettings.GetEvaluatedSearchPaths()
 		scanDepth: int = softwareSettings.GetEvaluatedSearchDepth()
 		dontDiveAfterMatch: bool = softwareSettings.GetEvaluatedDontDiveAfterMatch()

@@ -277,8 +277,46 @@ class QAVMWorkspace(SerializableBase):
 		return dependencies, notFoundDependencies
 
 
+	def GetSourceSoftwareHandlers(self) -> tuple[list[SoftwareHandler], set[str]]:
+		""" Returns the software handlers whose views or menu items are part of the workspace, in the order they are
+		listed (and the item UIDs that could not be resolved). This is what the workspace "shows". """
+		pluginManager: PluginManager = QApplication.instance().GetPluginManager()
+		handlers: dict[SoftwareHandler, None] = dict()  # ordered set
+		notFound: set[str] = set()
+		for uid in self.tiles + self.table + self.custom + self.menuItems:
+			plugin: QAVMPlugin | None = pluginManager.GetPlugin(uid)
+			swHandler: SoftwareHandler | None = plugin.GetSoftwareHandler(uid) if plugin else None
+			if swHandler is None:
+				notFound.add(uid)
+				continue
+			handlers[swHandler] = None
+		return list(handlers), notFound
+
+	def GetScanSoftwareHandlers(self) -> tuple[list[SoftwareHandler], set[str]]:
+		""" Returns the software handlers that have to be scanned for this workspace: the source software handlers
+		plus the (transitive) closure of their software interface dependencies, resolved per software (not per
+		plugin). Also returns the UIDs that could not be resolved. """
+		pluginManager: PluginManager = QApplication.instance().GetPluginManager()
+		handlers, notFound = self.GetSourceSoftwareHandlers()
+		result: dict[SoftwareHandler, None] = dict.fromkeys(handlers)
+		pending: list[SoftwareHandler] = list(handlers)
+		while pending:
+			for depUID in pending.pop(0).GetSoftwareInterfaceDependencies():
+				depHandler: SoftwareHandler | None = pluginManager.GetSoftwareHandler(depUID)
+				if depHandler is None:
+					notFound.add(depUID)
+					continue
+				if depHandler not in result:
+					result[depHandler] = None
+					pending.append(depHandler)
+		return list(result), notFound
+
 	def GetInvolvedSoftwareHandlers(self) -> tuple[set[SoftwareHandler], set[str]]:
-		""" Returns a set of software handlers involved in the workspace views (and a set of plugins that were not found). """
+		""" DEPRECATED: resolves on plugin level, i.e. returns ALL software handlers of every involved plugin (and of
+		their dependencies), not only the ones the workspace uses. Use GetSourceSoftwareHandlers() (what the workspace
+		shows) or GetScanSoftwareHandlers() (what has to be scanned) instead.
+
+		Returns a set of software handlers involved in the workspace views (and a set of plugins that were not found). """
 		plugins, notFoundPlugins = self.GetInvolvedPlugins()
 		pluginDeps, notFoundPluginDeps = self.GetPluginsDependenciesRecursive(plugins)
 		softwareHandlers: set[SoftwareHandler] = set()

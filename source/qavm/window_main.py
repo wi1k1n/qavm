@@ -96,7 +96,7 @@ class MainWindow(QMainWindow):
 
 		workspace: QAVMWorkspace = app.GetWorkspace()
 		self.workspaceID: str = workspace.GetID()
-		swHandlers, _ = workspace.GetInvolvedSoftwareHandlers()
+		swHandlers, _ = workspace.GetSourceSoftwareHandlers()
 		swTitle: str = ', '.join([f'{sw.GetName()}' for sw in swHandlers])[:50]
 
 		self.setWindowTitle(f'QAVM {GetQAVMVersionVariant()} - [{swTitle}]')
@@ -401,7 +401,7 @@ class MainWindow(QMainWindow):
 	def _loadViews(self):
 		""" Initial load: scans the softwares that weren't scanned yet (in the background), then builds the views. """
 		app = QApplication.instance()
-		swHandlers, _ = app.GetWorkspace().GetInvolvedSoftwareHandlers()
+		swHandlers, _ = app.GetWorkspace().GetScanSoftwareHandlers()
 		missing: list[SoftwareHandler] = [h for h in swHandlers if not app.IsSoftwareDescriptorsLoaded(h)]
 		if missing:
 			self._startScan(missing)
@@ -412,7 +412,7 @@ class MainWindow(QMainWindow):
 		if self._busy:
 			return
 		app = QApplication.instance()
-		swHandlers, _ = app.GetWorkspace().GetInvolvedSoftwareHandlers()
+		swHandlers, _ = app.GetWorkspace().GetScanSoftwareHandlers()
 		self._startScan(swHandlers)
 
 	def _startScan(self, swHandlers: list[SoftwareHandler]):

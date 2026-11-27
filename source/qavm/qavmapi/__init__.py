@@ -785,8 +785,26 @@ def CheckQAVMSoftwareInterface(interface: BaseSoftwareInterface, attrName: str, 
 	return True
 
 def GetQAVMCurrentWorkspaceId() -> Optional[str]:
+	""" Prefer GetQAVMCurrentWorkspaceSoftwareUIDs()/IsQAVMSoftwareInCurrentWorkspace(): checking for specific
+	workspace IDs doesn't work for workspaces composed by the user. """
 	qtApp: QCoreApplication | None = QApplication.instance()
 	if qtApp is None or type(qtApp).__name__ != 'QAVMApp' or not hasattr(qtApp, 'GetWorkspace'):
 		# logger.error("Couldn't get QAVM current workspace ID")
 		return None
 	return qtApp.GetWorkspace().GetID()
+
+def GetQAVMCurrentWorkspaceSoftwareUIDs() -> set[str]:
+	""" Returns the softwares shown in the current workspace (i.e. having views or menu items in it), as a set of
+	'<pluginID>#<softwareID>' strings. Empty set outside of QAVM. """
+	qtApp: QCoreApplication | None = QApplication.instance()
+	if qtApp is None or type(qtApp).__name__ != 'QAVMApp' or not hasattr(qtApp, 'GetWorkspace'):
+		return set()
+	workspace = qtApp.GetWorkspace()
+	if workspace is None or not hasattr(workspace, 'GetSourceSoftwareHandlers'):
+		return set()
+	swHandlers, _ = workspace.GetSourceSoftwareHandlers()
+	return {f'{swHandler.pluginID}#{swHandler.GetID()}' for swHandler in swHandlers}
+
+def IsQAVMSoftwareInCurrentWorkspace(pluginID: str, softwareID: str) -> bool:
+	""" Whether the given software is shown in the current workspace (see GetQAVMCurrentWorkspaceSoftwareUIDs). """
+	return f'{pluginID}#{softwareID}' in GetQAVMCurrentWorkspaceSoftwareUIDs()

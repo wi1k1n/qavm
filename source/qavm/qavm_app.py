@@ -124,6 +124,9 @@ class QAVMApp(QApplication):
 		for plugin in self.pluginManager.GetPlugins():
 			self.migrationManager.EnsurePluginData(plugin.GetUID(), plugin.GetVersionStr())
 
+		# Settings of all softwares are loaded up front (cheap); only the scan is scoped to the workspace.
+		self.settingsManager.LoadAllSoftwareSettings(self.pluginManager)
+
 		self.descDataManager: DescriptorDataManager = DescriptorDataManager(utils.GetQAVMDescriptorDataFilepath())
 		self.descDataManager.LoadData()
 

@@ -639,12 +639,28 @@ class SettingsManager:
 		if swHandler in self.softwareSettings:
 			self.softwareSettings[swHandler].Save()
 
+	def LoadAllSoftwareSettings(self, pluginManager: PluginManager) -> None:
+		""" Loads the settings of every software of every loaded plugin, regardless of the workspace. Loading settings
+		is cheap, and they are needed beyond the current workspace: software interfaces used across softwares, and
+		configuring a software (e.g. its search paths) before it is added to a workspace. """
+		for pluginID, softwareID, swHandler in pluginManager.GetSoftwareHandlers():
+			try:
+				self.LoadSoftwareSettings(swHandler)
+			except Exception:
+				logger.exception(f'Failed to load settings for software {pluginID}#{softwareID}')
+
+	def SaveAllSoftwareSettings(self) -> None:
+		for swHandler in self.softwareSettings:
+			self.SaveSoftwareSettings(swHandler)
+
 	def LoadWorkspaceSoftwareSettings(self, workspace: QAVMWorkspace) -> None:
-		""" Loads the software settings for the workspace views. """
+		""" Loads the settings of the softwares the workspace needs, unless they are already loaded (all software
+		settings are loaded at startup, see LoadAllSoftwareSettings, so this is normally a no-op). """
 		if not workspace or workspace.IsEmpty():
 			return
-		sfHandlers, notFoundPlugins = workspace.GetInvolvedSoftwareHandlers()
-		if notFoundPlugins:
-			logger.warning(f'Plugins not found while loading workspace software settings: {notFoundPlugins}')
-		for swHandler in sfHandlers:
-			self.LoadSoftwareSettings(swHandler)
+		swHandlers, notFound = workspace.GetScanSoftwareHandlers()
+		if notFound:
+			logger.warning(f'Workspace items not found while loading workspace software settings: {notFound}')
+		for swHandler in swHandlers:
+			if swHandler not in self.softwareSettings:
+				self.LoadSoftwareSettings(swHandler)

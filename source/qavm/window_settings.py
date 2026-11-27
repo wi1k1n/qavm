@@ -47,22 +47,30 @@ class PreferencesWindow(QWidget):
 		qavmWidgets: list[tuple[str, QWidget]] = [(n, w) for (n, w) in self.settingsManager.GetQAVMSettings().CreateWidgets(self.contentWidget) if w is not None]
 		generalSettingsItem = self.AddSettingsEntrySelectable("QAVM", qavmWidgets)
 
-		# Group settings by software handler
+		# Settings of all softwares are shown (they are all loaded): the current workspace's softwares first, the
+		# others grouped below, so a software can be configured before it is added to a workspace.
 		workspace: QAVMWorkspace = app.GetWorkspace()
-		swHandlersSet, _ = workspace.GetInvolvedSoftwareHandlers()
-		for swHandler in sorted(swHandlersSet, key=lambda sh: sh.GetName()):
-			if swSettings := self.settingsManager.GetSoftwareSettings(swHandler):
-				allSwWidgets = list(swSettings.CreateWidgets(self.contentWidget))
-				swSettingsWidgets: list[tuple[str, QWidget]] = [(n, s) for (n, s) in allSwWidgets if s is not None]
-				if not swSettingsWidgets:
-					continue  # Don't add software to the menu if it doesn't have any settings to show
+		workspaceHandlers, _ = workspace.GetSourceSoftwareHandlers()
+		workspaceHandlersSet = set(workspaceHandlers)
+		allHandlers = [swHandler for (_, _, swHandler) in self.pluginManager.GetSoftwareHandlers()]
+		otherHandlers = [h for h in allHandlers if h not in workspaceHandlersSet]
 
-				firstOriginalWidget = allSwWidgets[0][1] if allSwWidgets else None
-				if firstOriginalWidget is not None:
-					# First entry is directly associated with the software handler item (no named child)
-					self.AddSettingsEntrySelectable(swHandler.GetName(), swSettingsWidgets)
-				else:
-					self.AddSettingsEntryContainer(swHandler.GetName(), swSettingsWidgets)
+		for swHandler in sorted(workspaceHandlers, key=lambda sh: sh.GetName()):
+			self._addSoftwareSettingsEntry(swHandler)
+
+		otherHandlersWithSettings = [h for h in sorted(otherHandlers, key=lambda sh: sh.GetName()) if self.settingsManager.GetSoftwareSettings(h)]
+		if otherHandlersWithSettings:
+			otherItem = QStandardItem('Other software')
+			otherItem.setEditable(False)
+			otherItem.setFlags(Qt.ItemFlag.ItemIsEnabled)
+			otherItem.setToolTip('Software that is not part of the current workspace')
+			font = otherItem.font()
+			font.setItalic(True)
+			otherItem.setFont(font)
+			for swHandler in otherHandlersWithSettings:
+				self._addSoftwareSettingsEntry(swHandler, otherItem)
+			if otherItem.hasChildren():
+				self.menuModel.appendRow(otherItem)
 
 		# self.menuWidget.expandAll()
 		# self.menuWidget.expand(generalSettingsItem.index())
@@ -95,6 +103,22 @@ class PreferencesWindow(QWidget):
 		mainLayout.addLayout(self.settingsBarLayout)
 
 		self.setLayout(mainLayout)
+
+	def _addSoftwareSettingsEntry(self, swHandler, parentItem: QStandardItem | None = None) -> None:
+		swSettings: SoftwareBaseSettings | None = self.settingsManager.GetSoftwareSettings(swHandler)
+		if not swSettings:
+			return
+		allSwWidgets = list(swSettings.CreateWidgets(self.contentWidget))
+		swSettingsWidgets: list[tuple[str, QWidget]] = [(n, s) for (n, s) in allSwWidgets if s is not None]
+		if not swSettingsWidgets:
+			return  # Don't add software to the menu if it doesn't have any settings to show
+
+		firstOriginalWidget = allSwWidgets[0][1] if allSwWidgets else None
+		if firstOriginalWidget is not None:
+			# First entry is directly associated with the software handler item (no named child)
+			self.AddSettingsEntrySelectable(swHandler.GetName(), swSettingsWidgets, parentItem)
+		else:
+			self.AddSettingsEntryContainer(swHandler.GetName(), swSettingsWidgets, parentItem)
 
 	def AddSettingsEntry(self, title: str, widget: QWidget, parentItem: QStandardItem):
 		item = QStandardItem(title)
@@ -142,8 +166,10 @@ class PreferencesWindow(QWidget):
 
 	def _onMenuItemClicked(self, index):
 		item = self.menuModel.itemFromIndex(index)
-		if not item or item.parent() is not None:
-			return  # Only handle root-level items
+		if not item:
+			return
+		if item.parent() is not None and item.data(Qt.ItemDataRole.UserRole) is not None:
+			return  # Nested selectable items are handled by the selection change
 
 		# If this item has a directly associated widget, show it
 		directWidget = item.data(Qt.ItemDataRole.UserRole)
@@ -165,9 +191,6 @@ class PreferencesWindow(QWidget):
 
 	def closeEvent(self, event):
 		self.settingsManager.SaveQAVMSettings()
-		
-		swHandlers, _ = QApplication.instance().GetWorkspace().GetInvolvedSoftwareHandlers()
-		for swHandler in swHandlers:
-			self.settingsManager.SaveSoftwareSettings(swHandler)
+		self.settingsManager.SaveAllSoftwareSettings()  # any software's settings may have been edited
 
 		event.accept()
