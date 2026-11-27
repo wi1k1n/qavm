@@ -6,15 +6,16 @@ from contextlib import contextmanager
 from typing import Type, Optional, Iterator
 
 from PyQt6.QtCore import Qt, QMargins, QPoint, QByteArray, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QIcon, QKeySequence, QCursor, QColor, QBrush, QPainter, QMouseEvent
+from PyQt6.QtGui import QAction, QIcon, QKeySequence, QCursor, QColor, QBrush, QPainter, QMouseEvent, QPixmap
 from PyQt6.QtWidgets import (
 	QMainWindow, QWidget, QLabel, QTabWidget, QScrollArea, QStatusBar, QTableWidgetItem, QTableWidget,
 	QHeaderView, QMenu, QMenuBar, QStyledItemDelegate, QApplication, QAbstractItemView, QMessageBox,
 	QDialog, QVBoxLayout, QTextBrowser, QDialogButtonBox, QLineEdit, QHBoxLayout,
-	QSizePolicy, QTableView, QTableWidgetSelectionRange, QDockWidget, 
+	QSizePolicy, QTableView, QTableWidgetSelectionRange, QDockWidget, QSplitter,
 )
 
-from qavm.manager_plugin import PluginManager, SoftwareHandler, UID, QAVMWorkspace
+from qavm.manager_plugin import PluginManager, SoftwareHandler, UID, QAVMPlugin
+from qavm.manager_workspaces import Workspace, Page, PanelNode, SplitNode, LayoutNode
 from qavm.manager_settings import SettingsManager, QAVMGlobalSettings
 from qavm.widget_tiles import TilesWidget
 from qavm.manager_descriptor_data import DescriptorDataManager, DescriptorDataImpl
@@ -71,6 +72,34 @@ class MyTabWidget(QTabWidget):
 		if widget:
 			self.setCurrentWidget(widget)
 
+	def uidAt(self, index: int) -> str:
+		""" Returns the UID of the tab at the given index ('' if none). """
+		widget = self.widget(index)
+		return next((uid for uid, w in self._uidToWidget.items() if w is widget), '') if widget is not None else ''
+
+	def setTabColorByUid(self, uid: str, color: str):
+		""" Marks the tab with the given color (a colored dot + colored title); '' restores the default look. """
+		widget = self._uidToWidget.get(uid)
+		index: int = self.indexOf(widget) if widget is not None else -1
+		if index == -1:
+			return
+		qcolor = QColor(color) if color else QColor()
+		if not qcolor.isValid():
+			self.setTabIcon(index, QIcon())
+			self.tabBar().setTabTextColor(index, QColor())
+			return
+		size: int = 10
+		pixmap = QPixmap(size, size)
+		pixmap.fill(Qt.GlobalColor.transparent)
+		painter = QPainter(pixmap)
+		painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+		painter.setPen(Qt.PenStyle.NoPen)
+		painter.setBrush(qcolor)
+		painter.drawEllipse(0, 0, size, size)
+		painter.end()
+		self.setTabIcon(index, QIcon(pixmap))
+		self.tabBar().setTabTextColor(index, qcolor)
+
 class _ViewsBuildState:
 	""" Views being built in chunks: the new (not yet installed) tabs widget and the pending populate generators. """
 	TIME_SLICE_S: float = 0.03  # how long a single chunk may block the event loop
@@ -94,8 +123,8 @@ class MainWindow(QMainWindow):
 		self.descDataManager: DescriptorDataManager = app.GetDescriptorDataManager()
 		self.tagsManager: TagsManager = app.GetTagsManager()
 
-		workspace: QAVMWorkspace = app.GetWorkspace()
-		self.workspaceID: str = workspace.GetID()
+		workspace: Workspace = app.GetWorkspace()
+		self.workspaceUID: str = workspace.GetUID()
 		swHandlers, _ = workspace.GetSourceSoftwareHandlers()
 		swTitle: str = ', '.join([f'{sw.GetName()}' for sw in swHandlers])[:50]
 
@@ -192,7 +221,7 @@ class MainWindow(QMainWindow):
 		# switchMenu.aboutToShow.connect(populate_switch_menu)  # TODO: does this need dynamic update?
 
 		app = QApplication.instance()
-		workspace: QAVMWorkspace = app.GetWorkspace()
+		workspace: Workspace = app.GetWorkspace()
 
 		for swHandler, menuItemsUIDs in workspace.GetMenuItems().items():
 			for menuItemUID in menuItemsUIDs:
@@ -232,26 +261,72 @@ class MainWindow(QMainWindow):
 	# ######################### Views building #########################
 	# ##################################################################
 	def _createViews(self) -> '_ViewsBuildState':
-		""" Creates the (still empty) views for the current workspace from the already loaded descriptors.
+		""" Creates the (still empty) pages of the current workspace from the already loaded descriptors.
 		Never triggers a scan. The rows/tiles are populated later in chunks (see _buildViewsStep). """
 		app = QApplication.instance()
-		workspace: QAVMWorkspace = app.GetWorkspace()
+		workspace: Workspace = app.GetWorkspace()
 		state = _ViewsBuildState(MyTabWidget(self))
 
-		for swHandler, tilesViewsUIDs in workspace.GetTilesViews().items():
-			for viewUID in tilesViewsUIDs:
-				self._createTilesView(state, swHandler, viewUID)
-
-		for swHandler, tilesViewsUIDs in workspace.GetTableViews().items():
-			for viewUID in tilesViewsUIDs:
-				self._createTableView(state, swHandler, viewUID)
-
-		for swHandler, customViews in workspace.GetCustomViews().items():
-			for viewUID in customViews:
-				self._createCustomView(state, swHandler, viewUID)
+		for page in workspace.GetPages():
+			try:
+				widget, defaultTitle = self._createNodeWidget(state, page.root)
+			except Exception:
+				logger.exception(f'Failed to create page "{page.title or page.id}" of workspace {workspace.GetUID()}')
+				continue
+			if widget is None:
+				logger.warning(f'Page "{page.title or page.id}" of workspace {workspace.GetUID()} has no available views, skipping it')
+				continue
+			state.tabsWidget.addTabWithUid(widget, page.title or defaultTitle or page.id, page.id)
+			if page.color:
+				state.tabsWidget.setTabColorByUid(page.id, page.color)
 
 		# TODO: FreeMove view is currently not implemented
 		return state
+
+	def _createNodeWidget(self, state: '_ViewsBuildState', node: LayoutNode) -> tuple[QWidget | None, str]:
+		""" Creates the widget of a layout node; returns it (None if nothing is available) and its default title. """
+		if isinstance(node, PanelNode):
+			return self._createPanelWidget(state, node)
+
+		splitter = QSplitter(Qt.Orientation.Horizontal if node.orientation == 'h' else Qt.Orientation.Vertical)
+		splitter.setChildrenCollapsible(False)
+		titles: list[str] = []
+		sizes: list[int] = []
+		for childIdx, child in enumerate(node.children):
+			childWidget, childTitle = self._createNodeWidget(state, child)
+			if childWidget is None:
+				continue
+			splitter.addWidget(childWidget)
+			titles.append(childTitle)
+			if childIdx < len(node.sizes):
+				sizes.append(node.sizes[childIdx])
+		if splitter.count() == 0:
+			splitter.deleteLater()
+			return None, ''
+		if len(sizes) == splitter.count() and any(sizes):
+			splitter.setSizes(sizes)
+		return splitter, ' | '.join(t for t in titles if t)
+
+	def _createPanelWidget(self, state: '_ViewsBuildState', panel: PanelNode) -> tuple[QWidget | None, str]:
+		if not panel.sources:
+			return None, ''
+		if len(panel.sources) > 1:
+			logger.warning(f'Panel {panel.id}: multi-source panels are not supported yet, showing only {panel.sources[0]}')
+		viewUID: str = panel.sources[0]
+		plugin: QAVMPlugin | None = self.pluginManager.GetPlugin(viewUID)
+		swHandler: SoftwareHandler | None = plugin.GetSoftwareHandler(viewUID) if plugin else None
+		if swHandler is None:
+			logger.warning(f'Panel {panel.id}: software of view {viewUID} not found (plugin not loaded?)')
+			return None, ''
+
+		widget, defaultTitle = None, ''
+		if panel.kind == 'table':
+			widget, defaultTitle = self._createTableView(state, swHandler, viewUID, panel.id)
+		elif panel.kind == 'tiles':
+			widget, defaultTitle = self._createTilesView(state, swHandler, viewUID)
+		elif panel.kind == 'custom':
+			widget, defaultTitle = self._createCustomView(state, swHandler, viewUID)
+		return widget, panel.title or defaultTitle
 
 	def _installViews(self, state: '_ViewsBuildState'):
 		""" Replaces the current views with the freshly built ones. """
@@ -269,16 +344,16 @@ class MainWindow(QMainWindow):
 
 			self.tabsWidget.currentChanged.connect(self._onTabChanged)
 			self.tabsWidget.currentChanged.connect(lambda _idx: self.tagsPalette.OnActiveContextChanged())
-			lastOpenedTab: int = self.qavmSettings.GetWorkspaceLastOpenedTab(self.workspaceID)
-			if lastOpenedTab >= 0 and lastOpenedTab < self.tabsWidget.count():
-				self.tabsWidget.setCurrentIndex(lastOpenedTab)
+			lastOpenedPage: str = self.qavmSettings.GetWorkspaceLastOpenedPage(self.workspaceUID)
+			if lastOpenedPage:
+				self.tabsWidget.setCurrentTabByUid(lastOpenedPage)
 		self.tagsPalette.OnActiveContextChanged()
 
 	def _persistTableViewStates(self):
 		""" Stores the table states (sorting, column widths, ...) of the current views, so the rebuilt views get them. """
 		for tableWidget in getattr(self, 'tableWidgets', []):
 			try:
-				self.qavmSettings.SetWorkspaceTableViewState(self.workspaceID, tableWidget.viewUID, tableWidget.GetViewState())
+				self.qavmSettings.SetWorkspaceTableViewState(self.workspaceUID, tableWidget.panelID, tableWidget.GetViewState())
 			except RuntimeError:
 				pass  # underlying C++ object already deleted
 
@@ -300,49 +375,48 @@ class MainWindow(QMainWindow):
 
 		return descs
 
-	def _createTilesView(self, state: '_ViewsBuildState', swHandler: SoftwareHandler, viewUID: str):
+	def _createTilesView(self, state: '_ViewsBuildState', swHandler: SoftwareHandler, viewUID: str) -> tuple[QWidget | None, str]:
 		tileBuilderClass: Type[BaseTileBuilder] | None = swHandler.GetTileBuilderClass(viewUID)
 		if tileBuilderClass is None or not issubclass(tileBuilderClass, BaseTileBuilder):
-			return
+			return None, ''
 		tileBuilder: BaseTileBuilder = tileBuilderClass(swHandler.GetSettings(), self.descDataManager.GetDescriptorDataAccessor())
 
 		descs: list[BaseDescriptor] = self._prepareDescriptors(swHandler, viewUID, tileBuilder)
 
-		if tilesView := TilesWidget(descs, tileBuilder, swHandler, viewUID, parent=self, deferPopulate=True):
-			state.tabsWidget.insertTab(0, tilesView, tileBuilder.GetName())
-			# self.tabsWidget.addTabWithUid(tilesView, tileBuilder.GetName(), viewUID+descUID)
-			state.tasks.append((tileBuilder.GetName(), tilesView.IterPopulate()))
+		tilesView: TilesWidget = TilesWidget(descs, tileBuilder, swHandler, viewUID, parent=self, deferPopulate=True)
+		state.tasks.append((tileBuilder.GetName(), tilesView.IterPopulate()))
+		return tilesView, tileBuilder.GetName()
 
-	def _createTableView(self, state: '_ViewsBuildState', swHandler: SoftwareHandler, viewUID: str):
+	def _createTableView(self, state: '_ViewsBuildState', swHandler: SoftwareHandler, viewUID: str, panelID: str) -> tuple[QWidget | None, str]:
 		tableBuilderClass: Type[BaseTableBuilder] | None = swHandler.GetTableBuilderClass(viewUID)
 		if tableBuilderClass is None or not issubclass(tableBuilderClass, BaseTableBuilder):
-			return
+			return None, ''
 
 		tableBuilder: BaseTableBuilder = tableBuilderClass(swHandler.GetSettings(), self.descDataManager.GetDescriptorDataAccessor())
 
 		descs: list[BaseDescriptor] = self._prepareDescriptors(swHandler, viewUID, tableBuilder)
 
 		tableWidget: MyTableWidget = MyTableWidget(descs, tableBuilder, swHandler, viewUID, parent=self, deferPopulate=True)
-		state.tabsWidget.insertTab(0, tableWidget, tableBuilder.GetName())
-		# self.tabsWidget.addTabWithUid(tableWidget, tableBuilder.GetName(), viewUID+descUID)
+		tableWidget.panelID = panelID  # the persisted table state (sorting, widths, ...) is keyed by the panel
 		state.tableWidgets.append(tableWidget)
 
 		def populate():
 			yield from tableWidget.IterPopulate()
 			# The saved state (sorting, column widths, ...) can only be applied once all rows are there
-			savedState: dict = self.qavmSettings.GetWorkspaceTableViewState(self.workspaceID, viewUID)
+			savedState: dict = self.qavmSettings.GetWorkspaceTableViewState(self.workspaceUID, panelID)
 			if savedState:
 				tableWidget.ApplyViewState(savedState)
 		state.tasks.append((tableBuilder.GetName(), populate()))
+		return tableWidget, tableBuilder.GetName()
 
-	def _createCustomView(self, state: '_ViewsBuildState', swHandler: SoftwareHandler, viewUID: str):
+	def _createCustomView(self, state: '_ViewsBuildState', swHandler: SoftwareHandler, viewUID: str) -> tuple[QWidget | None, str]:
 		customViewClass: Type[BaseCustomView] | None = swHandler.GetCustomViewClass(viewUID)
 		if customViewClass is None or not issubclass(customViewClass, BaseCustomView):
-			return
+			return None, ''
 
 		softwareSettings: SoftwareBaseSettings = swHandler.GetSettings()
-		if customViewWidget := customViewClass(softwareSettings, self):
-			state.tabsWidget.insertTab(0, customViewWidget, customViewWidget.GetName())
+		customViewWidget: BaseCustomView = customViewClass(softwareSettings, self)
+		return customViewWidget, customViewWidget.GetName()
 
 	def _startBuildingViews(self):
 		""" Creates the views and populates them in time-sliced chunks from the event loop (widgets can only be
@@ -579,8 +653,9 @@ class MainWindow(QMainWindow):
 			QTimer.singleShot(0, _restore)
 
 	def _onTabChanged(self, index: int):
-		self.qavmSettings.SetWorkspaceLastOpenedTab(self.workspaceID, index)
-		self.qavmSettings.Save()  # TODO: should save now or later once per all changes?
+		if pageID := self.tabsWidget.uidAt(index):
+			self.qavmSettings.SetWorkspaceLastOpenedPage(self.workspaceUID, pageID)
+			self.qavmSettings.Save()  # TODO: should save now or later once per all changes?
 
 		if getattr(self, 'tableWidget', None) is not None:
 			self.tableWidget.clearFocus()
@@ -592,8 +667,7 @@ class MainWindow(QMainWindow):
 
 	def _saveUIState(self):
 		""" Persists per-workspace table state (sorting + column widths) and the global window/tags palette state. """
-		for tableWidget in getattr(self, 'tableWidgets', []):
-			self.qavmSettings.SetWorkspaceTableViewState(self.workspaceID, tableWidget.viewUID, tableWidget.GetViewState())
+		self._persistTableViewStates()
 
 		windowStateB64: str = bytes(self.saveState().toBase64().data()).decode('ascii')
 		self.qavmSettings.SetMainWindowState(windowStateB64)
@@ -688,9 +762,9 @@ class MainWindow(QMainWindow):
 	
 	def _switchToPluginSelection(self, swUID: str = ''):
 		app = QApplication.instance()
-		app.SetWorkspace(QAVMWorkspace())  # reset the workspace to force workspace manager dialog
-		
-		self.qavmSettings.SetWorkspaceLast(app.GetWorkspace())
+		app.SetWorkspace(Workspace())  # reset the workspace to force workspace manager dialog
+
+		self.qavmSettings.SetWorkspaceLastUID('')
 		self.qavmSettings.Save()  # TODO: storing the setting without being sure that the plugin runs leads to a deadlock (start and crash)
 		
 		self.dialogsManager.ShowWorkspaceManager()

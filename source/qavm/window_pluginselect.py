@@ -9,7 +9,8 @@ from functools import partial
 from typing import Optional
 import sys
 
-from qavm.manager_plugin import PluginManager, QAVMPlugin, SoftwareHandler, UID, QAVMWorkspace
+from qavm.manager_plugin import PluginManager, QAVMPlugin, SoftwareHandler, UID
+from qavm.manager_workspaces import WorkspaceManager, Workspace
 from qavm.manager_settings import SettingsManager, QAVMGlobalSettings
 from qavm.window_about import AboutDialog
 
@@ -34,19 +35,18 @@ class ReorderableListWidget(QListWidget):
 
 
 class EditFavoritesDialog(QDialog):
-	def __init__(self, pluginManager: PluginManager, qavmSettings: QAVMGlobalSettings, parent: QWidget | None = None):
+	def __init__(self, workspaceManager: WorkspaceManager, qavmSettings: QAVMGlobalSettings, parent: QWidget | None = None):
 		super().__init__(parent)
-		self.pluginManager = pluginManager
+		self.workspaceManager = workspaceManager
 		self.qavmSettings = qavmSettings
 		self.setWindowTitle("Edit Favorites")
 		self.setMinimumSize(650, 400)
 		self.setModal(True)
 
-		# Build workspace lookup: wsID -> (QAVMWorkspace, QAVMPlugin)
-		self._wsLookup: dict[str, tuple[QAVMWorkspace, QAVMPlugin]] = {}
-		for plugin in self.pluginManager.GetPlugins():
-			for ws in plugin.GetWorkspaces():
-				self._wsLookup[ws.GetID()] = (ws, plugin)
+		# Build workspace lookup: workspace UID -> (Workspace, origin label)
+		self._wsLookup: dict[str, tuple[Workspace, str]] = {}
+		for ws in self.workspaceManager.GetAll():
+			self._wsLookup[ws.GetUID()] = (ws, self.workspaceManager.GetOriginLabel(ws))
 
 		mainLayout = QVBoxLayout(self)
 
@@ -94,27 +94,23 @@ class EditFavoritesDialog(QDialog):
 
 		self._populateLists()
 
-	def _makeItemWidget(self, ws: QAVMWorkspace, plugin: QAVMPlugin) -> QWidget:
+	def _makeItemWidget(self, ws: Workspace, originLabel: str) -> QWidget:
 		widget = QWidget()
 		layout = QHBoxLayout(widget)
 		layout.setContentsMargins(4, 2, 4, 2)
 		nameLabel = QLabel(ws.GetName())
 		layout.addWidget(nameLabel)
 		layout.addStretch()
-		pluginLabel = QLabel(plugin.GetName())
+		pluginLabel = QLabel(originLabel)
 		pluginLabel.setStyleSheet("font-style: italic; color: gray;")
 		layout.addWidget(pluginLabel)
 		return widget
 
-	def _addListItem(self, listWidget: QListWidget, ws: QAVMWorkspace, plugin: QAVMPlugin):
+	def _addListItem(self, listWidget: QListWidget, ws: Workspace, originLabel: str):
 		item = QListWidgetItem(listWidget)
-		item.setData(Qt.ItemDataRole.UserRole, ws.GetID())
-		item.setToolTip(
-			f'{plugin.GetName()}'
-			f'\nVersion: {plugin.GetVersionStr()}'
-			f'\nID: {ws.GetID()}'
-		)
-		widget = self._makeItemWidget(ws, plugin)
+		item.setData(Qt.ItemDataRole.UserRole, ws.GetUID())
+		item.setToolTip(f'{originLabel}\nID: {ws.GetUID()}')
+		widget = self._makeItemWidget(ws, originLabel)
 		item.setSizeHint(QSize(widget.sizeHint().width(), 28))
 		listWidget.setItemWidget(item, widget)
 
@@ -124,14 +120,14 @@ class EditFavoritesDialog(QDialog):
 		# Populate favorites in saved order
 		for wsID in favoriteIDs:
 			if wsID in self._wsLookup:
-				ws, plugin = self._wsLookup[wsID]
-				self._addListItem(self.favoritesList, ws, plugin)
+				ws, originLabel = self._wsLookup[wsID]
+				self._addListItem(self.favoritesList, ws, originLabel)
 
 		# Populate available (non-favorites), sorted alphabetically
 		availableIDs = [wsID for wsID in self._wsLookup if wsID not in favoriteIDs]
 		for wsID in self._sortIDsByName(availableIDs):
-			ws, plugin = self._wsLookup[wsID]
-			self._addListItem(self.availableList, ws, plugin)
+			ws, originLabel = self._wsLookup[wsID]
+			self._addListItem(self.availableList, ws, originLabel)
 
 	def _sortIDsByName(self, wsIDs: list[str]) -> list[str]:
 		return sorted(wsIDs, key=lambda wsID: self._wsLookup[wsID][0].GetName().lower())
@@ -141,16 +137,16 @@ class EditFavoritesDialog(QDialog):
 			wsID = item.data(Qt.ItemDataRole.UserRole)
 			row = self.availableList.row(item)
 			self.availableList.takeItem(row)
-			ws, plugin = self._wsLookup[wsID]
-			self._addListItem(self.favoritesList, ws, plugin)
+			ws, originLabel = self._wsLookup[wsID]
+			self._addListItem(self.favoritesList, ws, originLabel)
 
 	def _removeFromFavorites(self):
 		for item in self.favoritesList.selectedItems():
 			wsID = item.data(Qt.ItemDataRole.UserRole)
 			row = self.favoritesList.row(item)
 			self.favoritesList.takeItem(row)
-			ws, plugin = self._wsLookup[wsID]
-			self._addListItem(self.availableList, ws, plugin)
+			ws, originLabel = self._wsLookup[wsID]
+			self._addListItem(self.availableList, ws, originLabel)
 		self._sortAndRebuildAvailable()
 
 	def _reapplyFavoriteWidgets(self):
@@ -159,8 +155,8 @@ class EditFavoritesDialog(QDialog):
 		for i in range(self.favoritesList.count()):
 			item = self.favoritesList.item(i)
 			wsID = item.data(Qt.ItemDataRole.UserRole)
-			ws, plugin = self._wsLookup[wsID]
-			widget = self._makeItemWidget(ws, plugin)
+			ws, originLabel = self._wsLookup[wsID]
+			widget = self._makeItemWidget(ws, originLabel)
 			item.setSizeHint(QSize(widget.sizeHint().width(), 28))
 			self.favoritesList.setItemWidget(item, widget)
 
@@ -173,8 +169,8 @@ class EditFavoritesDialog(QDialog):
 			wsIDs.append(item.data(Qt.ItemDataRole.UserRole))
 		self.availableList.clear()
 		for wsID in self._sortIDsByName(wsIDs):
-			ws, plugin = self._wsLookup[wsID]
-			self._addListItem(self.availableList, ws, plugin)
+			ws, originLabel = self._wsLookup[wsID]
+			self._addListItem(self.availableList, ws, originLabel)
 
 	def _save(self):
 		favoriteIDs: list[str] = []
@@ -196,6 +192,7 @@ class WorkspaceManagerWindow(QMainWindow):
 		app = QApplication.instance()
 		self.dialogsManager = app.GetDialogsManager()
 		self.pluginManager: PluginManager = app.GetPluginManager()
+		self.workspaceManager: WorkspaceManager = app.GetWorkspaceManager()
 		self.settingsManager: SettingsManager = app.GetSettingsManager()
 		self.qavmSettings: QAVMGlobalSettings = self.settingsManager.GetQAVMSettings()
 
@@ -231,7 +228,7 @@ class WorkspaceManagerWindow(QMainWindow):
 		menuBar.addMenu(helpMenu)
 
 	def _showEditFavoritesDialog(self):
-		dialog = EditFavoritesDialog(self.pluginManager, self.qavmSettings, self)
+		dialog = EditFavoritesDialog(self.workspaceManager, self.qavmSettings, self)
 		if dialog.exec() == QDialog.DialogCode.Accepted:
 			self._refreshFavoritesTab()
 
@@ -248,34 +245,9 @@ class WorkspaceManagerWindow(QMainWindow):
 	def _populateFavorites(self):
 		favoriteIDs: list[str] = self.qavmSettings.GetFavoriteWorkspaceIDs()
 
-		# Build lookup for workspace ID -> (workspace, plugin)
-		wsLookup: dict[str, tuple[QAVMWorkspace, QAVMPlugin]] = {}
-		for plugin in self.pluginManager.GetPlugins():
-			for ws in plugin.GetWorkspaces():
-				wsLookup[ws.GetID()] = (ws, plugin)
-
-		for wsID in favoriteIDs:
-			if wsID not in wsLookup:
-				continue
-			ws, plugin = wsLookup[wsID]
-			button = QPushButton(ws.GetName())
-			button.setToolTip(
-				f'{plugin.GetName()}'
-				f'\nVersion: {plugin.GetVersionStr()}'
-				f'\nPlugin: {plugin.GetExecutablePath()}'
-			)
-			button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-			button.clicked.connect(partial(self.selectWorkspaceButtonClicked, ws))
-
-			btnLayout = QHBoxLayout(button)
-			btnLayout.setContentsMargins(8, 0, 8, 0)
-			pluginLabel = QLabel(plugin.GetName())
-			pluginLabel.setStyleSheet("font-style: italic; background: transparent;")
-			pluginLabel.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-			btnLayout.addWidget(pluginLabel, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-			btnLayout.addStretch()
-
-			self.favoritesLayout.addWidget(button)
+		for wsUID in favoriteIDs:
+			if ws := self.workspaceManager.Resolve(wsUID):
+				self.favoritesLayout.addWidget(self._makeWorkspaceButton(ws))
 
 		if not favoriteIDs:
 			emptyWidget = QWidget()
@@ -308,27 +280,29 @@ class WorkspaceManagerWindow(QMainWindow):
 		layout = QVBoxLayout(tab)
 
 		for plugin in self.pluginManager.GetPlugins():
-			for ws in plugin.GetWorkspaces():
-				button = QPushButton(ws.GetName())
-				button.setToolTip(
-					f'{plugin.GetName()}'
-					f'\nVersion: {plugin.GetVersionStr()}'
-					f'\nPlugin: {plugin.GetExecutablePath()}'
-				)
-				button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-				button.clicked.connect(partial(self.selectWorkspaceButtonClicked, ws))
-
-				btnLayout = QHBoxLayout(button)
-				btnLayout.setContentsMargins(8, 0, 8, 0)
-				pluginLabel = QLabel(plugin.GetName())
-				pluginLabel.setStyleSheet("font-style: italic; background: transparent;")
-				pluginLabel.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-				btnLayout.addWidget(pluginLabel, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-				btnLayout.addStretch()
-
-				layout.addWidget(button)
+			for ws in self.workspaceManager.GetTemplates(plugin.GetUID()):
+				layout.addWidget(self._makeWorkspaceButton(ws))
 
 		return tab
+
+	def _makeWorkspaceButton(self, ws: Workspace) -> QPushButton:
+		originLabel: str = self.workspaceManager.GetOriginLabel(ws)
+		button = QPushButton(ws.GetName())
+		tooltip: str = originLabel
+		if ws.IsTemplate() and (plugin := self.pluginManager.GetPlugin(ws.GetPluginID())):
+			tooltip += f'\nVersion: {plugin.GetVersionStr()}\nPlugin: {plugin.GetExecutablePath()}'
+		button.setToolTip(f'{tooltip}\nID: {ws.GetUID()}')
+		button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+		button.clicked.connect(partial(self.selectWorkspaceButtonClicked, ws))
+
+		btnLayout = QHBoxLayout(button)
+		btnLayout.setContentsMargins(8, 0, 8, 0)
+		pluginLabel = QLabel(originLabel)
+		pluginLabel.setStyleSheet("font-style: italic; background: transparent;")
+		pluginLabel.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+		btnLayout.addWidget(pluginLabel, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+		btnLayout.addStretch()
+		return button
 
 	# def createPresetsTab(self) -> QWidget:
 	# 	swHandlers: list[tuple[str, str, SoftwareHandler]] = self.pluginManager.GetSoftwareHandlers()
@@ -415,8 +389,8 @@ class WorkspaceManagerWindow(QMainWindow):
 	# 		self.presetsTree.addTopLevelItem(parent)
 	# 		parent.setExpanded(True)
 
-	def selectWorkspaceButtonClicked(self, workspace: QAVMWorkspace):
-		self.qavmSettings.SetWorkspaceLast(workspace)
+	def selectWorkspaceButtonClicked(self, workspace: Workspace):
+		self.qavmSettings.SetWorkspaceLastUID(workspace.GetUID())
 		self.qavmSettings.Save()  # TODO: should we save it here?
 
 		self.dialogsManager.ShowWorkspace(workspace)

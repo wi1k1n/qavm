@@ -325,7 +325,8 @@ class MyTableWidget(QTableWidget):
 
 		self.mainWindow: QMainWindow = parent
 		self.swHandler: SoftwareHandler = swHandler
-		self.viewUID: str = viewUID
+		self.viewUID: str = viewUID  # the (source) view UID; also the tags context
+		self.panelID: str = viewUID  # the workspace panel showing this table (keys the persisted table state)
 
 		self.setAcceptDrops(True)  # accept tag bubbles dragged from the Tags palette
 

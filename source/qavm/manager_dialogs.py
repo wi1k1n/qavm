@@ -2,7 +2,7 @@ from qavm.window_pluginselect import WorkspaceManagerWindow
 from qavm.window_main import MainWindow
 from qavm.window_settings import PreferencesWindow
 from qavm.window_note_editor import NoteEditorDialog
-from qavm.manager_plugin import QAVMWorkspace
+from qavm.manager_workspaces import Workspace
 
 from PyQt6.QtWidgets import (
 	QApplication, QWidget, 
@@ -17,7 +17,7 @@ class DialogsManager:
 		self.mainWindow: MainWindow = None
 		self.windowPrefs: PreferencesWindow = None
 
-	def ShowWorkspace(self, workspace: QAVMWorkspace):
+	def ShowWorkspace(self, workspace: Workspace):
 		app = QApplication.instance()
 		app.GetSettingsManager().LoadWorkspaceSoftwareSettings(workspace)
 		app.SetWorkspace(workspace)

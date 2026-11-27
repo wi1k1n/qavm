@@ -190,11 +190,47 @@ class SerializableBase(object):
 		""" Deserializes the object from json. """
 		raise NotImplementedError("Deserialize method should be implemented in subclasses.")
 
+def ResolveSoftwareHandlersOfUIDs(uids: list[str]) -> tuple[list[SoftwareHandler], set[str]]:
+	""" Returns the software handlers the given item UIDs ('plugin#software#datapath') belong to, in order and without
+	duplicates (and the UIDs that could not be resolved). """
+	pluginManager: PluginManager = QApplication.instance().GetPluginManager()
+	handlers: dict[SoftwareHandler, None] = dict()  # ordered set
+	notFound: set[str] = set()
+	for uid in uids:
+		plugin: QAVMPlugin | None = pluginManager.GetPlugin(uid)
+		swHandler: SoftwareHandler | None = plugin.GetSoftwareHandler(uid) if plugin else None
+		if swHandler is None:
+			notFound.add(uid)
+			continue
+		handlers[swHandler] = None
+	return list(handlers), notFound
+
+def ExpandSoftwareInterfaceDependencies(swHandlers: list[SoftwareHandler]) -> tuple[list[SoftwareHandler], set[str]]:
+	""" Returns the given software handlers plus the (transitive) closure of their software interface dependencies,
+	resolved per software (not per plugin), and the dependency UIDs that could not be resolved. """
+	pluginManager: PluginManager = QApplication.instance().GetPluginManager()
+	result: dict[SoftwareHandler, None] = dict.fromkeys(swHandlers)
+	notFound: set[str] = set()
+	pending: list[SoftwareHandler] = list(swHandlers)
+	while pending:
+		for depUID in pending.pop(0).GetSoftwareInterfaceDependencies():
+			depHandler: SoftwareHandler | None = pluginManager.GetSoftwareHandler(depUID)
+			if depHandler is None:
+				notFound.add(depUID)
+				continue
+			if depHandler not in result:
+				result[depHandler] = None
+				pending.append(depHandler)
+	return list(result), notFound
+
 class QAVMWorkspace(SerializableBase):
+	""" A workspace as registered by a plugin (RegisterPluginWorkspaces): a flat list of view and menu item UIDs.
+	The main window works with manager_workspaces.Workspace, which is created from this (see Workspace.FromLegacy). """
 	def __init__(self, wsID: str = '', data: list[str] = [], name: str = '') -> None:
 		self.wsID: str = wsID
 		self.name: str = name
-		
+
+		self.items: list[str] = []  # all accepted view and menu item UIDs, in the registered order
 		self.tiles: list[str] = []
 		self.table: list[str] = []
 		self.custom: list[str] = []
@@ -221,12 +257,16 @@ class QAVMWorkspace(SerializableBase):
 						continue
 					if parts[1] == 'tiles':
 						self.tiles.append(uid)
+						self.items.append(uid)
 					elif parts[1] == 'table':
 						self.table.append(uid)
+						self.items.append(uid)
 					elif parts[1] == 'custom':
 						self.custom.append(uid)
+						self.items.append(uid)
 				elif parts[0] == 'menuitems':
 					self.menuItems.append(uid)
+					self.items.append(uid)
 
 	def GetID(self) -> str:
 		return self.wsID
@@ -280,36 +320,15 @@ class QAVMWorkspace(SerializableBase):
 	def GetSourceSoftwareHandlers(self) -> tuple[list[SoftwareHandler], set[str]]:
 		""" Returns the software handlers whose views or menu items are part of the workspace, in the order they are
 		listed (and the item UIDs that could not be resolved). This is what the workspace "shows". """
-		pluginManager: PluginManager = QApplication.instance().GetPluginManager()
-		handlers: dict[SoftwareHandler, None] = dict()  # ordered set
-		notFound: set[str] = set()
-		for uid in self.tiles + self.table + self.custom + self.menuItems:
-			plugin: QAVMPlugin | None = pluginManager.GetPlugin(uid)
-			swHandler: SoftwareHandler | None = plugin.GetSoftwareHandler(uid) if plugin else None
-			if swHandler is None:
-				notFound.add(uid)
-				continue
-			handlers[swHandler] = None
-		return list(handlers), notFound
+		return ResolveSoftwareHandlersOfUIDs(self.items)
 
 	def GetScanSoftwareHandlers(self) -> tuple[list[SoftwareHandler], set[str]]:
 		""" Returns the software handlers that have to be scanned for this workspace: the source software handlers
 		plus the (transitive) closure of their software interface dependencies, resolved per software (not per
 		plugin). Also returns the UIDs that could not be resolved. """
-		pluginManager: PluginManager = QApplication.instance().GetPluginManager()
 		handlers, notFound = self.GetSourceSoftwareHandlers()
-		result: dict[SoftwareHandler, None] = dict.fromkeys(handlers)
-		pending: list[SoftwareHandler] = list(handlers)
-		while pending:
-			for depUID in pending.pop(0).GetSoftwareInterfaceDependencies():
-				depHandler: SoftwareHandler | None = pluginManager.GetSoftwareHandler(depUID)
-				if depHandler is None:
-					notFound.add(depUID)
-					continue
-				if depHandler not in result:
-					result[depHandler] = None
-					pending.append(depHandler)
-		return list(result), notFound
+		expanded, depsNotFound = ExpandSoftwareInterfaceDependencies(handlers)
+		return expanded, notFound | depsNotFound
 
 	def GetInvolvedSoftwareHandlers(self) -> tuple[set[SoftwareHandler], set[str]]:
 		""" DEPRECATED: resolves on plugin level, i.e. returns ALL software handlers of every involved plugin (and of

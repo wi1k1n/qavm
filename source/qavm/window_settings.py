@@ -7,7 +7,8 @@ from PyQt6.QtGui import (
 	QStandardItemModel, QStandardItem,
 )
 
-from qavm.manager_plugin import PluginManager, QAVMWorkspace
+from qavm.manager_plugin import PluginManager
+from qavm.manager_workspaces import Workspace
 from qavm.manager_settings import SettingsManager
 
 from qavm.qavmapi import BaseSettings, SoftwareBaseSettings
@@ -49,7 +50,7 @@ class PreferencesWindow(QWidget):
 
 		# Settings of all softwares are shown (they are all loaded): the current workspace's softwares first, the
 		# others grouped below, so a software can be configured before it is added to a workspace.
-		workspace: QAVMWorkspace = app.GetWorkspace()
+		workspace: Workspace = app.GetWorkspace()
 		workspaceHandlers, _ = workspace.GetSourceSoftwareHandlers()
 		workspaceHandlersSet = set(workspaceHandlers)
 		allHandlers = [swHandler for (_, _, swHandler) in self.pluginManager.GetSoftwareHandlers()]

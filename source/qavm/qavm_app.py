@@ -3,6 +3,7 @@ from typing import List, Type, Any, Callable, cast
 from pathlib import Path
 
 from qavm.manager_plugin import PluginManager, SoftwareHandler, QAVMWorkspace, QAVMPlugin
+from qavm.manager_workspaces import WorkspaceManager, Workspace
 from qavm.manager_settings import SettingsManager, QAVMGlobalSettings
 from qavm.manager_dialogs import DialogsManager
 from qavm.manager_descriptor_data import DescriptorDataManager
@@ -143,7 +144,9 @@ class QAVMApp(QApplication):
 		self.scanController: ScanController = ScanController(self)
 		self.aboutToQuit.connect(self._onAboutToQuit)
 
-		self.workspace: QAVMWorkspace = self.qavmSettings.GetWorkspaceLast()
+		# Templates (from plugins) + user workspaces; also migrates the workspace settings of older versions
+		self.workspaceManager: WorkspaceManager = WorkspaceManager(self.pluginManager, self.qavmSettings, utils.GetQAVMWorkspacesDataFilepath())
+		self.workspace: Workspace = self.workspaceManager.Resolve(self.qavmSettings.GetWorkspaceLastUID()) or Workspace()
 
 		if self.workspace.IsEmpty():
 			self.dialogsManager.GetPluginSelectionWindow().show()
@@ -181,10 +184,13 @@ class QAVMApp(QApplication):
 	def GetTagsManager(self) -> TagsManager:
 		return self.tagsManager
 	
-	def GetWorkspace(self) -> QAVMWorkspace:
+	def GetWorkspaceManager(self) -> WorkspaceManager:
+		return self.workspaceManager
+
+	def GetWorkspace(self) -> Workspace:
 		return self.workspace
 	
-	def SetWorkspace(self, workspace: QAVMWorkspace) -> None:
+	def SetWorkspace(self, workspace: Workspace) -> None:
 		self.workspace = workspace
 	
 	def GetPluginsFolderPaths(self) -> list[Path]:

@@ -74,7 +74,7 @@ def main():
 		# args.selectedSoftwareUID = None
 		app = QAVMApp(sys.argv, args)
 		qavmSettings = app.GetSettingsManager().GetQAVMSettings()
-		qavmSettings.SetWorkspaceLast(None)
+		qavmSettings.SetWorkspaceLastUID('')
 		qavmSettings.Save()
 		app.closeAllWindows()
 		
