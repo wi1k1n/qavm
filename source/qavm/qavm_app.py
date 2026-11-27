@@ -1,4 +1,4 @@
-import argparse
+import argparse, gc
 from typing import List, Type, Any, Callable, cast
 from pathlib import Path
 
@@ -22,7 +22,7 @@ from qavm.qavmapi import (
 from qavm.utils_plugin_package import VerifyPlugin
 
 from PyQt6.QtCore import (
-	Qt, QEvent, 
+	Qt, QEvent, QCoreApplication,
 )
 from PyQt6.QtGui import (
     QIcon, 
@@ -260,6 +260,12 @@ class QAVMApp(QApplication):
 	def _onAboutToQuit(self) -> None:
 		# A running QThread must not be destroyed: stop the scan (finishes after the current descriptor).
 		self.scanController.CancelAndWait()
+
+		# Destroy the windows (and the widgets they keep alive, e.g. the view builders) while the QApplication still
+		# exists. Left to the interpreter teardown, they may be destroyed after it, which crashes on exit.
+		self.dialogsManager.DestroyAll()
+		QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
+		gc.collect()  # widgets only referenced from reference cycles
 	
 	def processArgs(self, args: argparse.Namespace) -> None:
 		# TODO: make these args globally accessible from everywhere

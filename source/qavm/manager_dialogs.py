@@ -67,6 +67,22 @@ class DialogsManager:
 		self._resetWindow(self.windowPrefs)
 		self.windowPrefs = None
 
+	def DestroyAll(self):
+		""" Destroys all windows (and so the widgets they keep alive). Called when the application quits: widgets must
+		be destroyed while the QApplication still exists. Otherwise Python may only destroy them after it, at
+		interpreter exit, which crashes (access violation). """
+		if self.mainWindow is not None:
+			self.mainWindow.StopBackgroundWork()
+		for window in (self.windowPrefs, self.mainWindow, self.selectPluginWindow):  # children before parents
+			if window is None:
+				continue
+			if window.isVisible():
+				window.close()  # e.g. on a programmatic quit: lets the window persist its state as usual
+			window.deleteLater()
+		self.windowPrefs = None
+		self.mainWindow = None
+		self.selectPluginWindow = None
+
 	def _resetWindow(self, window: QWidget):
 		if not window:
 			return
