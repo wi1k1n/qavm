@@ -317,9 +317,12 @@ class MyTableWidget(QTableWidget):
 	doubleClickedRight = pyqtSignal(int, int, Qt.KeyboardModifier)  # row, col, modifiers
 	doubleClickedMiddle = pyqtSignal(int, int, Qt.KeyboardModifier)  # row, col, modifiers
 
-	def __init__(self, descs: list[BaseDescriptor], tableBuilder: BaseTableBuilder, swHandler: SoftwareHandler, viewUID: str, parent: QMainWindow):
+	def __init__(self, descs: list[BaseDescriptor], tableBuilder: BaseTableBuilder, swHandler: SoftwareHandler, viewUID: str, parent: QMainWindow,
+			  deferPopulate: bool = False):
+		""" With deferPopulate=True the rows are not filled in the constructor: the caller must exhaust
+		IterPopulate() (e.g. in chunks from the event loop, to keep the GUI responsive). """
 		super().__init__(parent)
-		
+
 		self.mainWindow: QMainWindow = parent
 		self.swHandler: SoftwareHandler = swHandler
 		self.viewUID: str = viewUID
@@ -327,6 +330,9 @@ class MyTableWidget(QTableWidget):
 		self.setAcceptDrops(True)  # accept tag bubbles dragged from the Tags palette
 
 		self._setupTable(descs, tableBuilder, parent)
+		if not deferPopulate:
+			for _ in self.IterPopulate():
+				pass
 
 	def dragEnterEvent(self, event):
 		if event.mimeData().hasFormat(TAG_MIME_TYPE):
@@ -519,17 +525,31 @@ class MyTableWidget(QTableWidget):
 					return menu
 				ShowDynamicContextMenu(buildMenu, updateMenu, QCursor.pos())
 
+		self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+		self.customContextMenuRequested.connect(showContextMenu)
+
+	def IterPopulate(self):
+		""" Generator filling the table row by row; yields (rowsDone, rowsTotal) after each row and finalizes the
+		table setup (column widths, row heights) once all rows are populated. """
+		descs: list[BaseDescriptor] = self._descs
+		total: int = len(descs)
 		for r, desc in enumerate(descs):
 			self._populateRow(r, desc, r)
 			# Connect to the bound method (a QObject slot) rather than a partial so Qt auto-disconnects
 			# this connection when the widget is destroyed (e.g. on workspace switch). Otherwise the
 			# descriptor outlives the widget and keeps firing into a deleted widget/mainWindow.
 			desc.descDataUpdated.connect(self._onUpdateTableRowRequired)
+			yield r + 1, total
+		self._finalizeSetup()
+
+	def _finalizeSetup(self):
+		header: MyTableViewHeader = self.horizontalHeader()
+		headersCount: int = len(self._tableInfos)
 
 		# Apply per-column widths info after items are populated
 		header.SetSectionMinimumWidths(list(map(lambda info: info.minWidth, self._tableInfos)))
 		colDefaultWidths: list[int] = list(map(lambda info: info.defaultWidth, self._tableInfos))
-		if len(colDefaultWidths) == len(headers):
+		if len(colDefaultWidths) == headersCount:
 			for col, defW in enumerate(colDefaultWidths):
 				if defW > 0:
 					header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
@@ -541,9 +561,6 @@ class MyTableWidget(QTableWidget):
 		header.sectionResized.connect(self._onSectionResized)
 		header.sortIndicatorChanged.connect(self._onSortIndicatorChanged)
 		self._recomputeAllRowHeights()
-
-		self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-		self.customContextMenuRequested.connect(showContextMenu)
 
 	def _applyRowSelectionStyle(self):
 		""" Forces a single, uniform selection color for the whole row.

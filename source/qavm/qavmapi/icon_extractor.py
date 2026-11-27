@@ -1,5 +1,6 @@
 import io
 import json
+import threading
 import plistlib
 import struct
 from pathlib import Path
@@ -16,8 +17,16 @@ from qavm.qavmapi.media_cache import MediaCache
 RT_ICON = 3
 RT_GROUP_ICON = 14
 
+# The icons index (icons-data.json) and the media cache are read-modified-written: guard them, as icons may be
+# requested from the background scan thread (descriptors) as well as from the GUI thread (builders).
+_iconsCacheLock = threading.RLock()
+
 def GetIconFromExecutable(executablePath: Path) -> Path | None:
-	"""Searched for cached icon file and extracts if not found"""
+	"""Searched for cached icon file and extracts if not found. Thread-safe."""
+	with _iconsCacheLock:
+		return _getIconFromExecutable(executablePath)
+
+def _getIconFromExecutable(executablePath: Path) -> Path | None:
 	
 	"""
 	Icons cache data structure:
@@ -72,7 +81,11 @@ def GetIconFromExecutable(executablePath: Path) -> Path | None:
 	return cachedPath
 
 def ExtractIconFromExecutable(executablePath: Path) -> Path | None:
-	"""Extracts the icon from the executable file."""
+	"""Extracts the icon from the executable file. Thread-safe."""
+	with _iconsCacheLock:
+		return _extractIconFromExecutable(executablePath)
+
+def _extractIconFromExecutable(executablePath: Path) -> Path | None:
 	iconPath: Path | None = None
 	if PlatformWindows():
 		iconPath = GetIconFromExecutableWindows(executablePath)

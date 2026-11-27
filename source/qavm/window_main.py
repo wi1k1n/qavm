@@ -1,8 +1,9 @@
 import os  # TODO: Get rid of os.path in favor of pathlib
+import time
 from pathlib import Path
 from functools import partial
 from contextlib import contextmanager
-from typing import Type, Optional
+from typing import Type, Optional, Iterator
 
 from PyQt6.QtCore import Qt, QMargins, QPoint, QByteArray, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QIcon, QKeySequence, QCursor, QColor, QBrush, QPainter, QMouseEvent
@@ -23,6 +24,8 @@ from qavm.window_note_editor import NoteEditorDialog
 from qavm.window_about import AboutDialog
 from qavm.widget_table import MyTableWidget
 from qavm.window_tag_palette import TagsPaletteWidget
+from qavm.widget_busy_overlay import BusyOverlay
+from qavm.manager_scan import ScanController
 
 from qavm.qavmapi import (
 	BaseDescriptor, BaseSettings, BaseTileBuilder, BaseTableBuilder,
@@ -68,6 +71,17 @@ class MyTabWidget(QTabWidget):
 		if widget:
 			self.setCurrentWidget(widget)
 
+class _ViewsBuildState:
+	""" Views being built in chunks: the new (not yet installed) tabs widget and the pending populate generators. """
+	TIME_SLICE_S: float = 0.03  # how long a single chunk may block the event loop
+
+	def __init__(self, tabsWidget: MyTabWidget):
+		self.tabsWidget: MyTabWidget = tabsWidget
+		self.tableWidgets: list[MyTableWidget] = []
+		self.tasks: list[tuple[str, Iterator[tuple[int, int]]]] = []  # (view title, populate generator)
+		self.current: Iterator[tuple[int, int]] | None = None
+		self.currentTitle: str = ''
+
 class MainWindow(QMainWindow):
 	def __init__(self, parent: QWidget | None = None) -> None:
 		super(MainWindow, self).__init__(parent)
@@ -91,15 +105,36 @@ class MainWindow(QMainWindow):
 
 		self.pluginMenuItems: list[QMenu | QAction] = list()  # for some reason QMenu and QAction need to live in the MainWindow, otherwise Qt gets rid of them
 
+		# Background work state (software scan on a worker thread, then chunked views building on the GUI thread)
+		self._busy: bool = False
+		self._scanInProgress: bool = False
+		self._buildState: _ViewsBuildState | None = None
+		self._actionsDisabledWhileBusy: list[QAction] = list()
+
 		self._setupActions()
 		self._setupMenuBar()
 		self._setupStatusBar()
 
-		self._setupCentralWidget()
+		# The views are built asynchronously (see _loadViews), start with an empty tabs widget
+		self.tabsWidget: MyTabWidget = MyTabWidget(self)
+		self.tableWidgets: list[MyTableWidget] = []
+		self.setCentralWidget(self.tabsWidget)
 		self._setupTagsDock()
 
 		self._restoreWindowGeometry()
 		self._restoreTagsDockState()
+
+		self.busyOverlay: BusyOverlay = BusyOverlay(self)
+		self.busyOverlay.cancelRequested.connect(self._onCancelRequested)
+
+		scanController: ScanController = app.GetScanController()
+		scanController.progress.connect(self._onScanProgress)
+		scanController.finished.connect(self._onScanFinished)
+		scanController.cancelled.connect(self._onScanCancelled)
+		scanController.failed.connect(self._onScanFailed)
+
+		# Let the window show up first, then scan (if needed) and build the views
+		QTimer.singleShot(0, self._loadViews)
 
 	def _setupActions(self):
 		self.actionPrefs = QAction("&Preferences", self)
@@ -193,35 +228,59 @@ class MainWindow(QMainWindow):
 		self.statusBar = QStatusBar()
 		self.setStatusBar(self.statusBar)
 
-	# TODO: this shouldn't be in constructor!
-	def _setupCentralWidget(self):
-		self.tabsWidget: MyTabWidget = MyTabWidget(self)
-		self.tableWidgets: list[MyTableWidget] = []
-
+	# ##################################################################
+	# ######################### Views building #########################
+	# ##################################################################
+	def _createViews(self) -> '_ViewsBuildState':
+		""" Creates the (still empty) views for the current workspace from the already loaded descriptors.
+		Never triggers a scan. The rows/tiles are populated later in chunks (see _buildViewsStep). """
 		app = QApplication.instance()
 		workspace: QAVMWorkspace = app.GetWorkspace()
+		state = _ViewsBuildState(MyTabWidget(self))
 
 		for swHandler, tilesViewsUIDs in workspace.GetTilesViews().items():
 			for viewUID in tilesViewsUIDs:
-				self._createTilesView(swHandler, viewUID)
+				self._createTilesView(state, swHandler, viewUID)
 
 		for swHandler, tilesViewsUIDs in workspace.GetTableViews().items():
 			for viewUID in tilesViewsUIDs:
-				self._createTableView(swHandler, viewUID)
+				self._createTableView(state, swHandler, viewUID)
 
 		for swHandler, customViews in workspace.GetCustomViews().items():
 			for viewUID in customViews:
-				self._createCustomView(swHandler, viewUID)
+				self._createCustomView(state, swHandler, viewUID)
 
 		# TODO: FreeMove view is currently not implemented
+		return state
 
-		self.setCentralWidget(self.tabsWidget)
+	def _installViews(self, state: '_ViewsBuildState'):
+		""" Replaces the current views with the freshly built ones. """
+		with self._frozenTagsDockWidth():
+			oldWidget = self.takeCentralWidget()
+			if oldWidget:
+				oldWidget.blockSignals(True)  # don't report the tab removal as a user tab change
+				oldWidget.deleteLater()
 
-		self.tabsWidget.currentChanged.connect(self._onTabChanged)
-		lastOpenedTab: int = self.qavmSettings.GetWorkspaceLastOpenedTab(self.workspaceID)
-		if lastOpenedTab >= 0 and lastOpenedTab < self.tabsWidget.count():
-			self.tabsWidget.setCurrentIndex(lastOpenedTab)
+			self.tabsWidget = state.tabsWidget
+			self.tableWidgets = state.tableWidgets
+			if self.tableWidgets:
+				self.tableWidget = self.tableWidgets[-1]
+			self.setCentralWidget(self.tabsWidget)
 
+			self.tabsWidget.currentChanged.connect(self._onTabChanged)
+			self.tabsWidget.currentChanged.connect(lambda _idx: self.tagsPalette.OnActiveContextChanged())
+			lastOpenedTab: int = self.qavmSettings.GetWorkspaceLastOpenedTab(self.workspaceID)
+			if lastOpenedTab >= 0 and lastOpenedTab < self.tabsWidget.count():
+				self.tabsWidget.setCurrentIndex(lastOpenedTab)
+		self.tagsPalette.OnActiveContextChanged()
+
+	def _persistTableViewStates(self):
+		""" Stores the table states (sorting, column widths, ...) of the current views, so the rebuilt views get them. """
+		for tableWidget in getattr(self, 'tableWidgets', []):
+			try:
+				self.qavmSettings.SetWorkspaceTableViewState(self.workspaceID, tableWidget.viewUID, tableWidget.GetViewState())
+			except RuntimeError:
+				pass  # underlying C++ object already deleted
 
 	def _prepareDescriptors(self, swHandler: SoftwareHandler, viewUID: str, builder: BaseBuilder):
 		# TODO: consider having some more understandable scheme for fetching descriptor types from dataPaths
@@ -231,8 +290,8 @@ class MainWindow(QMainWindow):
 			return []
 
 		app = QApplication.instance()
-		descsMap: dict[str, list[BaseDescriptor]] = app.GetSoftwareDescriptors(swHandler)  # TODO: check to not iterate unnecessarily over unsupported descriptors
-		
+		descsMap: dict[str, list[BaseDescriptor]] = app.GetLoadedSoftwareDescriptors(swHandler)  # TODO: check to not iterate unnecessarily over unsupported descriptors
+
 		descs: list[BaseDescriptor] = []
 		for descUID, descsCur in descsMap.items():
 			descType: Optional[str] = UID.DataPathGetLastPart(descUID)
@@ -240,45 +299,198 @@ class MainWindow(QMainWindow):
 				descs.extend(builder.ProcessDescriptors(descType, descsCur))
 
 		return descs
-		
-	def _createTilesView(self, swHandler: SoftwareHandler, viewUID: str):
+
+	def _createTilesView(self, state: '_ViewsBuildState', swHandler: SoftwareHandler, viewUID: str):
 		tileBuilderClass: Type[BaseTileBuilder] | None = swHandler.GetTileBuilderClass(viewUID)
 		if tileBuilderClass is None or not issubclass(tileBuilderClass, BaseTileBuilder):
 			return
 		tileBuilder: BaseTileBuilder = tileBuilderClass(swHandler.GetSettings(), self.descDataManager.GetDescriptorDataAccessor())
-		
+
 		descs: list[BaseDescriptor] = self._prepareDescriptors(swHandler, viewUID, tileBuilder)
 
-		if tilesView := TilesWidget(descs, tileBuilder, swHandler, viewUID, parent=self):
-			self.tabsWidget.insertTab(0, tilesView, tileBuilder.GetName())
+		if tilesView := TilesWidget(descs, tileBuilder, swHandler, viewUID, parent=self, deferPopulate=True):
+			state.tabsWidget.insertTab(0, tilesView, tileBuilder.GetName())
 			# self.tabsWidget.addTabWithUid(tilesView, tileBuilder.GetName(), viewUID+descUID)
-			
-	def _createTableView(self, swHandler: SoftwareHandler, viewUID: str):
+			state.tasks.append((tileBuilder.GetName(), tilesView.IterPopulate()))
+
+	def _createTableView(self, state: '_ViewsBuildState', swHandler: SoftwareHandler, viewUID: str):
 		tableBuilderClass: Type[BaseTableBuilder] | None = swHandler.GetTableBuilderClass(viewUID)
 		if tableBuilderClass is None or not issubclass(tableBuilderClass, BaseTableBuilder):
 			return
-		
+
 		tableBuilder: BaseTableBuilder = tableBuilderClass(swHandler.GetSettings(), self.descDataManager.GetDescriptorDataAccessor())
-		
+
 		descs: list[BaseDescriptor] = self._prepareDescriptors(swHandler, viewUID, tableBuilder)
-		
-		self.tableWidget: MyTableWidget = MyTableWidget(descs, tableBuilder, swHandler, viewUID, parent=self)
-		self.tabsWidget.insertTab(0, self.tableWidget, tableBuilder.GetName())
+
+		tableWidget: MyTableWidget = MyTableWidget(descs, tableBuilder, swHandler, viewUID, parent=self, deferPopulate=True)
+		state.tabsWidget.insertTab(0, tableWidget, tableBuilder.GetName())
 		# self.tabsWidget.addTabWithUid(tableWidget, tableBuilder.GetName(), viewUID+descUID)
-		self.tableWidgets.append(self.tableWidget)
+		state.tableWidgets.append(tableWidget)
 
-		savedState: dict = self.qavmSettings.GetWorkspaceTableViewState(self.workspaceID, viewUID)
-		if savedState:
-			self.tableWidget.ApplyViewState(savedState)
+		def populate():
+			yield from tableWidget.IterPopulate()
+			# The saved state (sorting, column widths, ...) can only be applied once all rows are there
+			savedState: dict = self.qavmSettings.GetWorkspaceTableViewState(self.workspaceID, viewUID)
+			if savedState:
+				tableWidget.ApplyViewState(savedState)
+		state.tasks.append((tableBuilder.GetName(), populate()))
 
-	def _createCustomView(self, swHandler: SoftwareHandler, viewUID: str):
+	def _createCustomView(self, state: '_ViewsBuildState', swHandler: SoftwareHandler, viewUID: str):
 		customViewClass: Type[BaseCustomView] | None = swHandler.GetCustomViewClass(viewUID)
 		if customViewClass is None or not issubclass(customViewClass, BaseCustomView):
 			return
-		
+
 		softwareSettings: SoftwareBaseSettings = swHandler.GetSettings()
 		if customViewWidget := customViewClass(softwareSettings, self):
-			self.tabsWidget.insertTab(0, customViewWidget, customViewWidget.GetName())
+			state.tabsWidget.insertTab(0, customViewWidget, customViewWidget.GetName())
+
+	def _startBuildingViews(self):
+		""" Creates the views and populates them in time-sliced chunks from the event loop (widgets can only be
+		created on the GUI thread, so this keeps the window responsive instead of blocking until all rows exist). """
+		self._setBusy(True, 'Building views...', cancelable=False)
+		self._persistTableViewStates()  # the new tables restore the current tables' state (sorting, widths, ...)
+		try:
+			self._buildState = self._createViews()
+		except Exception:
+			logger.exception('Failed to create views')
+			self._buildState = None
+			self._setBusy(False)
+			return
+		QTimer.singleShot(0, self._buildViewsStep)
+
+	def _buildViewsStep(self):
+		state: _ViewsBuildState | None = self._buildState
+		if state is None:
+			return  # building was aborted (e.g. window closed)
+
+		deadline: float = time.monotonic() + _ViewsBuildState.TIME_SLICE_S
+		try:
+			while time.monotonic() < deadline:
+				if state.current is None:
+					if not state.tasks:
+						self._finishBuildingViews()
+						return
+					state.currentTitle, state.current = state.tasks.pop(0)
+				try:
+					done, total = next(state.current)
+					self.busyOverlay.SetProgress(f'Building {state.currentTitle}: {done}/{total}', done, total)
+				except StopIteration:
+					state.current = None
+		except Exception:
+			logger.exception(f'Failed to build view "{state.currentTitle}"')
+			state.current = None  # skip the broken view, continue with the others
+
+		QTimer.singleShot(0, self._buildViewsStep)
+
+	def _finishBuildingViews(self):
+		state: _ViewsBuildState | None = self._buildState
+		self._buildState = None
+		if state is not None:
+			self._installViews(state)
+		self._setBusy(False)
+
+	def _abortBuildingViews(self):
+		state: _ViewsBuildState | None = self._buildState
+		self._buildState = None
+		if state is not None:
+			state.tabsWidget.deleteLater()
+
+	# ##################################################################
+	# ######################## Scan / busy state #######################
+	# ##################################################################
+	def _loadViews(self):
+		""" Initial load: scans the softwares that weren't scanned yet (in the background), then builds the views. """
+		app = QApplication.instance()
+		swHandlers, _ = app.GetWorkspace().GetInvolvedSoftwareHandlers()
+		missing: list[SoftwareHandler] = [h for h in swHandlers if not app.IsSoftwareDescriptorsLoaded(h)]
+		if missing:
+			self._startScan(missing)
+		else:
+			self._startBuildingViews()
+
+	def _rescanSoftware(self):
+		if self._busy:
+			return
+		app = QApplication.instance()
+		swHandlers, _ = app.GetWorkspace().GetInvolvedSoftwareHandlers()
+		self._startScan(swHandlers)
+
+	def _startScan(self, swHandlers: list[SoftwareHandler]):
+		app = QApplication.instance()
+		self._setBusy(True, 'Scanning software...', cancelable=True)
+		self._scanInProgress = True
+		if not app.StartSoftwareScan(swHandlers):
+			logger.warning('Could not start software scan: another scan is already running')
+			self._scanInProgress = False
+			self._setBusy(False)
+
+	def _onScanProgress(self, stage: str, text: str, current: int, total: int):
+		if not self._scanInProgress:
+			return
+		self.busyOverlay.SetProgress(text, current, total)
+
+	def _onScanFinished(self, results: dict):
+		if not self._scanInProgress:
+			return
+		self._scanInProgress = False
+		QApplication.instance().CommitSoftwareDescriptors(results)
+		count: int = sum(len(descs) for descsMap in results.values() for descs in descsMap.values())
+		self.statusBar.showMessage(f'Scan finished: {count} item(s) found', 5000)
+		self._startBuildingViews()
+
+	def _onScanCancelled(self):
+		if not self._scanInProgress:
+			return
+		self._scanInProgress = False
+		self.statusBar.showMessage('Scan cancelled', 5000)
+		self._setBusy(False)
+
+	def _onScanFailed(self, error: str):
+		if not self._scanInProgress:
+			return
+		self._scanInProgress = False
+		self.statusBar.showMessage(f'Scan failed: {error}', 10000)
+		self._setBusy(False)
+
+	def _onCancelRequested(self):
+		if self._scanInProgress:
+			QApplication.instance().GetScanController().Cancel()
+
+	def _setBusy(self, busy: bool, title: str = '', cancelable: bool = False):
+		""" Grays out the window (overlay with progress) and disables all actions/shortcuts while busy. """
+		if busy:
+			if self._busy:
+				self.busyOverlay.SetTitle(title)
+				self.busyOverlay.SetCancelable(cancelable)
+				self.busyOverlay.SetProgress('', 0, 0)
+				return
+			self._busy = True
+			self._actionsDisabledWhileBusy = [a for a in self.findChildren(QAction) if a.isEnabled()]
+			for action in self._actionsDisabledWhileBusy:
+				action.setEnabled(False)
+			self.tagsDock.setEnabled(False)
+			self.busyOverlay.ShowBusy(title, cancelable)
+			return
+
+		if not self._busy:
+			return
+		self._busy = False
+		for action in self._actionsDisabledWhileBusy:
+			try:
+				action.setEnabled(True)
+			except RuntimeError:
+				pass  # action was deleted in the meantime
+		self._actionsDisabledWhileBusy = list()
+		self.tagsDock.setEnabled(True)
+		self.busyOverlay.HideBusy()
+
+	def StopBackgroundWork(self):
+		""" Stops the running scan (blocking until its thread stops) and the views building. """
+		if self._scanInProgress:
+			self._scanInProgress = False
+			QApplication.instance().GetScanController().CancelAndWait()
+		self._abortBuildingViews()
+		self._setBusy(False)
 
 	def _setupTagsDock(self):
 		self.tagsPalette: TagsPaletteWidget = TagsPaletteWidget(self)
@@ -374,6 +586,7 @@ class MainWindow(QMainWindow):
 			self.tableWidget.clearFocus()
 
 	def closeEvent(self, event):
+		self.StopBackgroundWork()
 		self._saveUIState()
 		super().closeEvent(event)
 
@@ -482,17 +695,6 @@ class MainWindow(QMainWindow):
 		
 		self.dialogsManager.ShowWorkspaceManager()
 	
-	def _rescanSoftware(self):
-		app = QApplication.instance()
-		swHandlers, _ = app.GetWorkspace().GetInvolvedSoftwareHandlers()
-		for swHandler in swHandlers:
-			app.LoadSoftwareDescriptors(swHandler)
-		with self._frozenTagsDockWidth():
-			oldWidget = self.takeCentralWidget()
-			if oldWidget:
-				oldWidget.deleteLater()
-			self._setupCentralWidget()
-
 	def _showAboutDialog(self):
 		aboutDialog: AboutDialog = AboutDialog(self, self.pluginManager)
 		aboutDialog.exec()

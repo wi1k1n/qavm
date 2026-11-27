@@ -49,6 +49,8 @@ class DialogsManager:
 		return self.windowPrefs
 	
 	def ResetMainWindow(self):
+		if self.mainWindow is not None:
+			self.mainWindow.StopBackgroundWork()  # don't leave a scan running for a window that is going away
 		self._resetWindow(self.mainWindow)
 		self.mainWindow = None
 

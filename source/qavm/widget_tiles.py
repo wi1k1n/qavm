@@ -29,7 +29,10 @@ import qavm.logs as logs
 logger = logs.logger
 
 class TilesWidget(QWidget):
-	def __init__(self, descs: list[BaseDescriptor], tileBuilder: BaseTileBuilder, swHandler: SoftwareHandler, viewUID: str, parent: QWidget):
+	def __init__(self, descs: list[BaseDescriptor], tileBuilder: BaseTileBuilder, swHandler: SoftwareHandler, viewUID: str, parent: QWidget,
+			  deferPopulate: bool = False):
+		""" With deferPopulate=True the tiles are not created in the constructor: the caller must exhaust
+		IterPopulate() (e.g. in chunks from the event loop, to keep the GUI responsive). """
 		super().__init__(parent)
 
 		self.descs = descs
@@ -42,13 +45,25 @@ class TilesWidget(QWidget):
 
 		self.setAcceptDrops(True)  # accept tag bubbles dragged from the Tags palette
 
-		tiles = self._createTiles(descs)
-		flWidget = self._createFlowLayoutWithFromWidgets(tiles)
+		flWidget = self._createFlowLayoutWithFromWidgets([])
 		scrollWidget = self._wrapWidgetInScrollArea(flWidget)
 
 		layout = QVBoxLayout(self)
 		layout.setContentsMargins(0, 0, 0, 0)
 		layout.addWidget(scrollWidget)
+
+		if not deferPopulate:
+			for _ in self.IterPopulate():
+				pass
+
+	def IterPopulate(self):
+		""" Generator creating the tiles one by one; yields (tilesDone, tilesTotal) after each tile. """
+		total: int = len(self.descs)
+		for idx, desc in enumerate(self.descs):
+			tileWidget: QWidget = self._createTile(desc)
+			tileWidget.setFixedWidth(tileWidget.sizeHint().width())
+			self.flowLayout.addWidget(tileWidget)
+			yield idx + 1, total
 
 	def dragEnterEvent(self, event):
 		if event.mimeData().hasFormat(TAG_MIME_TYPE):
@@ -115,19 +130,14 @@ class TilesWidget(QWidget):
 		tileWidget.customContextMenuRequested.connect(lambda pos, d=desc: self._showContextMenu(d))
 		return tileWidget
 
-	def _createTiles(self, descs: list[BaseDescriptor]) -> list[QWidget]:
-		tiles = []
-
-		for desc in descs:
-			tileWidget = self.tileBuilder.CreateTileWidget(desc, self.mainWindow)
-			self._setupTileWidget(desc, tileWidget)
-			# Connect to the bound method (a QObject slot) rather than a partial so Qt auto-disconnects
-			# this connection when the widget is destroyed (e.g. on workspace switch). Otherwise the
-			# descriptor outlives the widget and keeps firing into a deleted widget/mainWindow.
-			desc.descDataUpdated.connect(self._onDescDataUpdated)
-			tiles.append(tileWidget)
-
-		return tiles
+	def _createTile(self, desc: BaseDescriptor) -> QWidget:
+		tileWidget = self.tileBuilder.CreateTileWidget(desc, self.mainWindow)
+		self._setupTileWidget(desc, tileWidget)
+		# Connect to the bound method (a QObject slot) rather than a partial so Qt auto-disconnects
+		# this connection when the widget is destroyed (e.g. on workspace switch). Otherwise the
+		# descriptor outlives the widget and keeps firing into a deleted widget/mainWindow.
+		desc.descDataUpdated.connect(self._onDescDataUpdated)
+		return tileWidget
 	
 	def _onDescDataUpdated(self):
 		desc = self.sender()

@@ -501,7 +501,11 @@ class QualifierIdentificationConfig(object):
 		return fileContents
 
 class BaseQualifier(object):
-	""" Base class for software qualifiers. Qualifier is used to identify the software (e.g. based on the directory contents) """
+	""" Base class for software qualifiers. Qualifier is used to identify the software (e.g. based on the directory contents)
+
+	Threading: QAVM scans the software on a background (non-GUI) thread. `ProcessSearchPaths`, `GetIdentificationConfig`
+	and `Identify` are called from that thread, so they must not create or touch any GUI objects (QWidget, QPixmap,
+	QIcon, message boxes, ...) and should only read settings. Shared caches must be guarded by locks. """
 	def __init__(self):
 		pass
 
@@ -518,7 +522,13 @@ class BaseQualifier(object):
 		return True
 
 class BaseDescriptor(QObject):
-	""" Base class for software descriptors. Descriptor is used to represent the software among other plugin parts, such as TileBuilder, TableBuilder, ContextMenu, etc. """
+	""" Base class for software descriptors. Descriptor is used to represent the software among other plugin parts, such as TileBuilder, TableBuilder, ContextMenu, etc.
+
+	Threading: descriptors are constructed on a background (non-GUI) thread while QAVM scans the software, and are
+	moved to the GUI thread afterwards. Hence `__init__` must not create or touch any GUI objects (QWidget, QPixmap,
+	QIcon, message boxes, ...; QImage is fine) and should only read settings. Shared caches must be guarded by locks.
+	On the other hand, `__init__` is the right place for expensive non-GUI work (parsing files, running tools,
+	extracting icons to files, ...): table/tile builders run on the GUI thread and should stay cheap. """
 	updated_old = pyqtSignal()  # this is deprecated, DONT REMOVE: keep until overhaul is done
 	descDataUpdated = pyqtSignal()  # data in the corresponding BaseDescriptorData has changed
 

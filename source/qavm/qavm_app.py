@@ -9,6 +9,7 @@ from qavm.manager_descriptor_data import DescriptorDataManager
 from qavm.manager_tags import TagsManager
 from qavm.manager_migration import MigrationManager
 from qavm.manager_update import UpdateManager, UpdateReport
+from qavm.manager_scan import ScanController, ScanJob, BuildScanJobs, RunScanJobs
 from qavm.window_update import UpdateAvailableDialog
 
 import qavm.qavmapi.utils as utils  # TODO: rename to qutils
@@ -136,6 +137,9 @@ class QAVMApp(QApplication):
 		self.updateManager.noUpdatesFound.connect(self._onUpdateCheckNoUpdates)
 		self.updateManager.checkFailed.connect(self._onUpdateCheckFailed)
 
+		self.scanController: ScanController = ScanController(self)
+		self.aboutToQuit.connect(self._onAboutToQuit)
+
 		self.workspace: QAVMWorkspace = self.qavmSettings.GetWorkspaceLast()
 
 		if self.workspace.IsEmpty():
@@ -212,81 +216,41 @@ class QAVMApp(QApplication):
 	def ResetSoftwareDescriptors(self) -> None:
 		self.softwareDescriptors = dict()
 
+	def IsSoftwareDescriptorsLoaded(self, swHandler: SoftwareHandler) -> bool:
+		return swHandler in self.softwareDescriptors
+
+	def GetLoadedSoftwareDescriptors(self, swHandler: SoftwareHandler) -> dict[str, list[BaseDescriptor]]:
+		""" Returns the already loaded descriptors of the software (never triggers a scan). """
+		return self.softwareDescriptors.get(swHandler, dict())
+
+	def CommitSoftwareDescriptors(self, results: dict[SoftwareHandler, dict[str, list[BaseDescriptor]]]) -> None:
+		""" Replaces the descriptors of the scanned softwares with the scan results (GUI thread only). """
+		for swHandler, descsMap in results.items():
+			self.softwareDescriptors[swHandler] = descsMap
+
+	def GetScanController(self) -> ScanController:
+		return self.scanController
+
+	def StartSoftwareScan(self, swHandlers: list[SoftwareHandler]) -> bool:
+		""" Starts scanning the given softwares in the background. Results are delivered via the scan controller's
+		`finished` signal and must be committed with CommitSoftwareDescriptors(). Returns False if a scan is running. """
+		if self.scanController.IsRunning():
+			return False
+		jobs: list[ScanJob] = BuildScanJobs(swHandlers, self.settingsManager)
+		return self.scanController.Start(swHandlers, jobs)
+
 	def LoadSoftwareDescriptors(self, swHandler: SoftwareHandler) -> None:
+		""" Synchronous (blocking) scan + commit. Prefer StartSoftwareScan() from the GUI. """
 		self.softwareDescriptors[swHandler] = self.ScanSoftware(swHandler)
-	
+
 	def ScanSoftware(self, swHandler: SoftwareHandler) -> dict[str, list[BaseDescriptor]]:
-		descs: dict[str, list[BaseDescriptor]] = dict()
-		softwareSettings: SoftwareBaseSettings = self.settingsManager.GetSoftwareSettings(swHandler)
-		searchPaths: list[Path] = softwareSettings.GetEvaluatedSearchPaths()
-		for descDPath, (qualifier, descClass) in swHandler.GetDescriptorClasses().items():
-			descs[descDPath] = self._scanSoftwareDescriptor(
-				qualifier, descClass, softwareSettings, searchPaths,
-				scanDepth=softwareSettings.GetEvaluatedSearchDepth(),
-				dontDiveAfterMatch=softwareSettings.GetEvaluatedDontDiveAfterMatch()
-				)
-		return descs
+		""" Synchronous (blocking) scan of a single software on the calling thread. """
+		jobs: list[ScanJob] = BuildScanJobs([swHandler], self.settingsManager)
+		return RunScanJobs([swHandler], jobs).get(swHandler, dict())
 
-	def _scanSoftwareDescriptor(self,
-							 qualifier: BaseQualifier,
-							 descriptorClass: Type[BaseDescriptor],
-							 softwareSettings: SoftwareBaseSettings,
-							 searchPaths: list[Path],
-							 scanDepth: int = 1,
-							 dontDiveAfterMatch: bool = True,
-							 ) -> list[BaseDescriptor]:
-		searchPaths = qualifier.ProcessSearchPaths(searchPaths)
-		
-		config: QualifierIdentificationConfig = qualifier.GetIdentificationConfig()
-		
-		def getDirListIgnoreError(pathDir: Path) -> list[Path]:
-			try:
-				return [d for d in pathDir.iterdir() if d.is_dir()]
-			except:
-				pass
-			return list()
-		
-		def getDirItemsListIgnoreError(pathDir: Path) -> list[Path]:
-			try:
-				return [d for d in pathDir.iterdir()]
-			except:
-				pass
-			return list()
-		
-		softwareDescs: list[BaseDescriptor] = list()
-
-		currentDepthLevel: int = 0
-		searchPathsList = set(searchPaths)
-		for searchPath in searchPathsList:
-			items: set[Path] = set(getDirItemsListIgnoreError(searchPath))
-			for currentDepthLevel in range(scanDepth):
-				subdirs: set[Path] = set()
-				for item in sorted(items):
-					try:
-						passed = config.IdentificationMaskPasses(item)
-						if not passed:
-							if currentDepthLevel < scanDepth - 1 and item.is_dir():  # skip unnecessary iteration due to depth limit
-								subdirs.update(set(getDirListIgnoreError(item)))
-							continue
-
-						fileContents: dict[str, str | bytes] = config.GetFileContents(item)
-						if not qualifier.Identify(item, fileContents):
-							if currentDepthLevel < scanDepth - 1 and item.is_dir():  # skip unnecessary iteration due to depth limit
-								subdirs.update(set(getDirListIgnoreError(item)))
-							continue
-						descriptor: BaseDescriptor = descriptorClass(item, softwareSettings, fileContents)
-						# descData: dict = self.descDataManager.GetDescriptorData(descriptor)
-						# descriptor.AttachDescriptorData(descData)
-						softwareDescs.append(descriptor)
-
-						if not dontDiveAfterMatch and currentDepthLevel < scanDepth - 1 and item.is_dir():
-							subdirs.update(set(getDirListIgnoreError(item)))
-					except Exception as e:
-						logger.error(f'Error processing item {item} for qualifier {type(qualifier).__name__}: {e}')
-						continue
-				items = subdirs
-		
-		return softwareDescs
+	def _onAboutToQuit(self) -> None:
+		# A running QThread must not be destroyed: stop the scan (finishes after the current descriptor).
+		self.scanController.CancelAndWait()
 	
 	def processArgs(self, args: argparse.Namespace) -> None:
 		# TODO: make these args globally accessible from everywhere
