@@ -28,7 +28,7 @@ from qavm.window_tag_palette import TagsPaletteWidget
 from qavm.widget_busy_overlay import BusyOverlay
 from qavm.manager_scan import ScanController
 from qavm.window_workspace_editor import WorkspaceEditorDialog
-from qavm.joint_views import ViewSource, JointTableBuilder, JointTileBuilder
+from qavm.joint_views import ViewSource, JointTableBuilder, JointTileBuilder, CollectViewDescriptors
 
 from qavm.qavmapi import (
 	BaseDescriptor, BaseSettings, BaseTileBuilder, BaseTableBuilder,
@@ -425,22 +425,7 @@ class MainWindow(QMainWindow):
 				pass  # underlying C++ object already deleted
 
 	def _prepareDescriptors(self, swHandler: SoftwareHandler, viewUID: str, builder: BaseBuilder):
-		# TODO: consider having some more understandable scheme for fetching descriptor types from dataPaths
-		descTypes: list[str] = [t for t in map(UID.DataPathGetLastPart, swHandler.GetDescriptorClasses().keys()) if t]
-		descTypes = builder.GetSupportedDescriptorTypes(descTypes)
-		if not descTypes:
-			return []
-
-		app = QApplication.instance()
-		descsMap: dict[str, list[BaseDescriptor]] = app.GetLoadedSoftwareDescriptors(swHandler)  # TODO: check to not iterate unnecessarily over unsupported descriptors
-
-		descs: list[BaseDescriptor] = []
-		for descUID, descsCur in descsMap.items():
-			descType: Optional[str] = UID.DataPathGetLastPart(descUID)
-			if descType in descTypes:
-				descs.extend(builder.ProcessDescriptors(descType, descsCur))
-
-		return descs
+		return CollectViewDescriptors(swHandler, builder)
 
 	def _createTilesView(self, state: '_ViewsBuildState', sources: list[ViewSource]) -> tuple[QWidget | None, str]:
 		""" A tiles view of one source, or of several sources (joint tiles view). """

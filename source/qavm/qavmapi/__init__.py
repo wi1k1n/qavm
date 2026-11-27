@@ -844,3 +844,67 @@ def GetQAVMCurrentWorkspaceSoftwareUIDs() -> set[str]:
 def IsQAVMSoftwareInCurrentWorkspace(pluginID: str, softwareID: str) -> bool:
 	""" Whether the given software is shown in the current workspace (see GetQAVMCurrentWorkspaceSoftwareUIDs). """
 	return f'{pluginID}#{softwareID}' in GetQAVMCurrentWorkspaceSoftwareUIDs()
+def _GetQAVMApp():
+	qtApp: QCoreApplication | None = QApplication.instance()
+	if qtApp is None or type(qtApp).__name__ != 'QAVMApp':
+		return None
+	return qtApp
+
+def GetQAVMLoadedDescriptors(softwareUID: str | None = None) -> list[BaseDescriptor]:
+	""" The descriptors QAVM has currently loaded (never triggers a scan): of all softwares, or of the given one
+	('<pluginID>#<softwareID>'). Only the softwares of the current workspace and their 'software_interface_dependencies'
+	are scanned. The descriptor objects are replaced by new ones on every rescan, so don't keep them. GUI thread only. """
+	qtApp = _GetQAVMApp()
+	if qtApp is None:
+		return []
+	if softwareUID is None:
+		return qtApp.GetAllSoftwareDescriptors()
+	swHandler = qtApp.GetPluginManager().GetSoftwareHandler(softwareUID)
+	if swHandler is None:
+		return []
+	return [desc for descs in qtApp.GetLoadedSoftwareDescriptors(swHandler).values() for desc in descs]
+
+def GetQAVMDescriptorSoftwareUID(desc: BaseDescriptor) -> str:
+	""" '<pluginID>#<softwareID>' of the software a loaded descriptor belongs to ('' if it isn't loaded). """
+	qtApp = _GetQAVMApp()
+	swHandler = qtApp.GetSoftwareHandlerOfDescriptor(desc) if qtApp is not None else None
+	return f'{swHandler.pluginID}#{swHandler.GetID()}' if swHandler is not None else ''
+
+class PickSource(object):
+	""" A tab of the descriptor picker: a table view of a software.
+	- softwareUID: '<pluginID>#<softwareID>'
+	- viewUID: the table view to show ('<pluginID>#<softwareID>#views/table/<id>'); '' = the software's first table view
+	- accept(desc) -> None if the descriptor can be picked, otherwise the reason why not (such rows are hidden unless
+	  the user chooses to show them, and can't be picked)
+	- title: the tab title ('' = the software's name) """
+	def __init__(self, softwareUID: str, viewUID: str = '', accept: Optional[Callable[[BaseDescriptor], Optional[str]]] = None, title: str = ''):
+		self.softwareUID: str = softwareUID
+		self.viewUID: str = viewUID
+		self.accept: Optional[Callable[[BaseDescriptor], Optional[str]]] = accept
+		self.title: str = title
+
+class PickExtraTab(object):
+	""" A plugin provided tab of the descriptor picker. createWidget(parent) returns a QWidget with a signal
+	`picked(object)`; whatever it emits is returned as PickResult.value. """
+	def __init__(self, title: str, createWidget: Callable[[QWidget], QWidget]):
+		self.title: str = title
+		self.createWidget: Callable[[QWidget], QWidget] = createWidget
+
+class PickResult(object):
+	""" What the user picked: a descriptor (desc, softwareUID, viewUID) or the value of an extra tab (value, tabTitle). """
+	def __init__(self, desc: Optional[BaseDescriptor] = None, softwareUID: str = '', viewUID: str = '', value: Any = None, tabTitle: str = ''):
+		self.desc: Optional[BaseDescriptor] = desc
+		self.softwareUID: str = softwareUID
+		self.viewUID: str = viewUID
+		self.value: Any = value
+		self.tabTitle: str = tabTitle
+
+def PickQAVMDescriptor(title: str, sources: list[PickSource], parent: QWidget | None = None, extraTabs: list[PickExtraTab] | None = None,
+					   message: str = '') -> Optional[PickResult]:
+	""" Lets the user pick a descriptor in the real QAVM tables of the given softwares (same columns, sorting, tags as
+	in the workspace), or something from the extra tabs. Returns None if cancelled. Modal, GUI thread only. """
+	if _GetQAVMApp() is None:
+		return None
+	from qavm.window_descriptor_picker import DescriptorPickerDialog  # core module (imported lazily: no import cycle)
+	dialog = DescriptorPickerDialog(title, sources, extraTabs or [], message, parent)
+	return dialog.Pick()

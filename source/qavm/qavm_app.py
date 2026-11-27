@@ -222,6 +222,14 @@ class QAVMApp(QApplication):
 				allDescriptors.extend(descs)
 		return allDescriptors
 	
+	def GetSoftwareHandlerOfDescriptor(self, desc: BaseDescriptor) -> SoftwareHandler | None:
+		""" The software a loaded descriptor belongs to (None if it isn't loaded). """
+		for swHandler, descsMap in self.softwareDescriptors.items():
+			for descs in descsMap.values():
+				if any(d is desc for d in descs):
+					return swHandler
+		return None
+
 	def ResetSoftwareDescriptors(self) -> None:
 		self.softwareDescriptors = dict()
 

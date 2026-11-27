@@ -318,19 +318,27 @@ class MyTableWidget(QTableWidget):
 	doubleClickedLeft = pyqtSignal(int, int, Qt.KeyboardModifier)  # row, col, modifiers
 	doubleClickedRight = pyqtSignal(int, int, Qt.KeyboardModifier)  # row, col, modifiers
 	doubleClickedMiddle = pyqtSignal(int, int, Qt.KeyboardModifier)  # row, col, modifiers
+	descriptorActivated = pyqtSignal(object)  # pick mode: a row was double clicked / Enter was pressed (the descriptor)
 
 	def __init__(self, descs: list[BaseDescriptor], tableBuilder: BaseTableBuilder, swHandler: SoftwareHandler, viewUID: str, parent: QMainWindow,
-			  deferPopulate: bool = False):
+			  deferPopulate: bool = False, pickMode: bool = False):
 		""" With deferPopulate=True the rows are not filled in the constructor: the caller must exhaust
-		IterPopulate() (e.g. in chunks from the event loop, to keep the GUI responsive). """
+		IterPopulate() (e.g. in chunks from the event loop, to keep the GUI responsive).
+		With pickMode=True the table is used to choose a descriptor (e.g. in a dialog): activating a row emits
+		descriptorActivated instead of the builder's click handling, and there is no context menu / tag dropping
+		(so the parent doesn't need to be the main window). """
 		super().__init__(parent)
 
 		self.mainWindow: QMainWindow = parent
 		self.swHandler: SoftwareHandler = swHandler
 		self.viewUID: str = viewUID  # the (source) view UID; also the tags context
 		self.panelID: str = viewUID  # the workspace panel showing this table (keys the persisted table state)
+		self.pickMode: bool = pickMode
+		self._rowPredicate = None  # (desc) -> bool: False hides the row
+		self._textFilter: str = ''
+		self._searchTextCache: dict[int, str] = {}  # descIdx -> lowercase searchable text of the row
 
-		self.setAcceptDrops(True)  # accept tag bubbles dragged from the Tags palette
+		self.setAcceptDrops(not pickMode)  # accept tag bubbles dragged from the Tags palette
 
 		self._setupTable(descs, tableBuilder, parent)
 		if not deferPopulate:
@@ -450,13 +458,54 @@ class MyTableWidget(QTableWidget):
 		super().wheelEvent(event)
 
 	def keyPressEvent(self, event):
-		if event.key() == Qt.Key.Key_N and event.modifiers() == Qt.KeyboardModifier.ControlModifier:
+		if self.pickMode and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
 			desc: BaseDescriptor | None = self._selectedRowDescriptor()
 			if desc is not None:
+				self.descriptorActivated.emit(desc)
+				event.accept()
+				return
+		if not self.pickMode and event.key() == Qt.Key.Key_N and event.modifiers() == Qt.KeyboardModifier.ControlModifier:
+			desc: BaseDescriptor | None = self._selectedRowDescriptor()
+			if desc is not None and hasattr(self.mainWindow, '_showNoteEditorDialog'):
 				self.mainWindow._showNoteEditorDialog(desc)
 				event.accept()
 				return
 		super().keyPressEvent(event)
+
+	def GetSelectedDescriptor(self) -> BaseDescriptor | None:
+		""" The descriptor of the selected row (None if no row is selected). """
+		return self._selectedRowDescriptor()
+
+	def GetDescriptors(self) -> list[BaseDescriptor]:
+		return list(self._descs)
+
+	def SetRowPredicate(self, predicate) -> None:
+		""" predicate(desc) -> bool: rows it returns False for are hidden (None shows all rows). """
+		self._rowPredicate = predicate
+		self._applyFilters()
+
+	def SetTextFilter(self, text: str) -> None:
+		""" Hides the rows whose texts (cells, filter targets, path) don't contain every word of `text`. """
+		self._textFilter = (text or '').strip().lower()
+		self._applyFilters()
+
+	def _searchTextOf(self, row: int, descIdx: int, desc: BaseDescriptor) -> str:
+		if descIdx not in self._searchTextCache:
+			parts: list[str] = [str(getattr(desc, 'dirPath', ''))]
+			for c, info in enumerate(self._tableInfos):
+				item = self.item(row, c)
+				if item is not None and item.text():
+					parts.append(item.text())
+				widget = self.cellWidget(row, c)
+				if widget is not None and callable(getattr(widget, 'text', None)):
+					parts.append(str(widget.text()))
+				if info.getFilterTargets is not None:
+					try:
+						parts.extend(_filterKeyOf(t) for t in (info.getFilterTargets(desc) or []))
+					except Exception:
+						pass
+			self._searchTextCache[descIdx] = '\n'.join(parts).lower()
+		return self._searchTextCache[descIdx]
 
 	def _selectedRowDescriptor(self) -> BaseDescriptor | None:
 		""" Returns the descriptor for the currently selected row, or None if there is no valid selection. """
@@ -507,6 +556,11 @@ class MyTableWidget(QTableWidget):
 
 		self._applyRowSelectionStyle()
 
+		if self.pickMode:
+			self.doubleClickedLeft.connect(self._onPickDoubleClicked)
+			self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+			return
+
 		# TODO: do these need to be signals if they are only used internally? Could just call the methods directly.
 		self.doubleClickedLeft.connect(partial(self._onTableItemDoubleClickedLeft, self, tableBuilder))
 		self.clickedMiddle.connect(partial(self._onTableItemClickedMiddle, self, tableBuilder))
@@ -536,6 +590,11 @@ class MyTableWidget(QTableWidget):
 
 		self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 		self.customContextMenuRequested.connect(showContextMenu)
+
+	def _onPickDoubleClicked(self, row: int, col: int, modifiers: Qt.KeyboardModifier):
+		desc: BaseDescriptor | None = self._descriptorForRow(row) if row >= 0 else None
+		if desc is not None:
+			self.descriptorActivated.emit(desc)
 
 	def IterPopulate(self):
 		""" Generator filling the table row by row; yields (rowsDone, rowsTotal) after each row and finalizes the
@@ -570,6 +629,11 @@ class MyTableWidget(QTableWidget):
 		header.sectionResized.connect(self._onSectionResized)
 		header.sortIndicatorChanged.connect(self._onSortIndicatorChanged)
 		self._recomputeAllRowHeights()
+		if self._hasRowFilters():
+			self._applyFilters()
+
+	def _hasRowFilters(self) -> bool:
+		return bool(self._activeFilters) or self._rowPredicate is not None or bool(self._textFilter)
 
 	def _applyRowSelectionStyle(self):
 		""" Forces a single, uniform selection color for the whole row.
@@ -772,7 +836,12 @@ class MyTableWidget(QTableWidget):
 				continue
 			desc: BaseDescriptor = self._descs[descIdx]
 			visible: bool = True
-			for col, keys in self._activeFilters.items():
+			if self._rowPredicate is not None and not self._rowPredicate(desc):
+				visible = False
+			if visible and self._textFilter:
+				searchText: str = self._searchTextOf(row, descIdx, desc)
+				visible = all(word in searchText for word in self._textFilter.split())
+			for col, keys in (self._activeFilters.items() if visible else ()):
 				if not keys:
 					continue
 				getFilterTargets = self._tableInfos[col].getFilterTargets
@@ -913,8 +982,9 @@ class MyTableWidget(QTableWidget):
 		self.setSortingEnabled(False)
 		self._populateRow(targetRow, desc, descIdx)
 		self.setSortingEnabled(sortingEnabled)
+		self._searchTextCache.pop(descIdx, None)
 		# A data change (e.g. tags) can alter filter compliance for this row.
-		if self._activeFilters:
+		if self._hasRowFilters():
 			self._applyFilters()
 
 	def _onTableItemDoubleClickedLeft(self, tableWidget: QTableWidget, tableBuilder: BaseTableBuilder, row: int, col: int, modifiers: Qt.KeyboardModifier):

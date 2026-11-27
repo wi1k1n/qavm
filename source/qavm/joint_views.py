@@ -25,6 +25,21 @@ logger = logs.logger
 
 SOFTWARE_COLUMN_KEY: str = '__software__'
 
+def CollectViewDescriptors(swHandler, builder) -> list[BaseDescriptor]:
+	""" The loaded descriptors of the software that the view (builder) supports, processed by the builder. """
+	from PyQt6.QtWidgets import QApplication
+	from qavm.manager_plugin import UID
+	descTypes: list[str] = [t for t in map(UID.DataPathGetLastPart, swHandler.GetDescriptorClasses().keys()) if t]
+	descTypes = builder.GetSupportedDescriptorTypes(descTypes)
+	if not descTypes:
+		return []
+	descsMap: dict[str, list[BaseDescriptor]] = QApplication.instance().GetLoadedSoftwareDescriptors(swHandler)
+	descs: list[BaseDescriptor] = []
+	for descUID, descsCur in descsMap.items():
+		if UID.DataPathGetLastPart(descUID) in descTypes:
+			descs.extend(builder.ProcessDescriptors(UID.DataPathGetLastPart(descUID), descsCur))
+	return descs
+
 class ViewSource:
 	""" One source of a joint view: a view (builder) of a software and the descriptors it shows. """
 	def __init__(self, swHandler, viewUID: str, builder, descs: list[BaseDescriptor]) -> None:
