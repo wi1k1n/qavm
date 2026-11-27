@@ -104,13 +104,14 @@ class SplitNode:
 	""" Child nodes laid out side by side ('h') or stacked ('v'). """
 	TYPE: str = 'split'
 
-	def __init__(self, orientation: str = 'h', children: list[LayoutNode] | None = None, sizes: list[int] | None = None) -> None:
+	def __init__(self, orientation: str = 'h', children: list[LayoutNode] | None = None, sizes: list[int] | None = None, nodeID: str = '') -> None:
+		self.id: str = nodeID or MakeNodeID()  # keys the persisted (user-dragged) splitter sizes
 		self.orientation: str = orientation
 		self.children: list[LayoutNode] = list(children or [])
-		self.sizes: list[int] = list(sizes or [])  # relative sizes of the children ([] -> equal)
+		self.sizes: list[int] = list(sizes or [])  # initial relative sizes of the children ([] -> equal)
 
 	def Serialize(self) -> dict[str, Any]:
-		return {'type': self.TYPE, 'orientation': self.orientation, 'sizes': list(self.sizes),
+		return {'type': self.TYPE, 'id': self.id, 'orientation': self.orientation, 'sizes': list(self.sizes),
 				'children': [child.Serialize() for child in self.children]}
 
 LayoutNode = Union[PanelNode, SplitNode]
@@ -140,7 +141,8 @@ def DeserializeNode(data: Any) -> Optional[LayoutNode]:
 			sizes = []
 		if len(children) == 1:
 			return children[0]  # a split with a single child is just that child
-		return SplitNode(orientation, children, sizes)
+		nodeID = data.get('id', '')
+		return SplitNode(orientation, children, sizes, nodeID if isinstance(nodeID, str) else '')
 	logger.error(f'Unknown workspace layout node type: {data!r}')
 	return None
 
@@ -150,6 +152,95 @@ def IterPanels(node: Optional[LayoutNode]) -> Iterator[PanelNode]:
 	elif isinstance(node, SplitNode):
 		for child in node.children:
 			yield from IterPanels(child)
+
+def IterNodes(node: Optional[LayoutNode]) -> Iterator[LayoutNode]:
+	""" All nodes of a layout tree (depth first, parents before children). """
+	if node is None:
+		return
+	yield node
+	if isinstance(node, SplitNode):
+		for child in node.children:
+			yield from IterNodes(child)
+
+##############################################################################
+############################ Layout tree editing #############################
+##############################################################################
+# Operations on the layout tree of a page. They keep the tree normalized: no split with less than two children, and
+# no split directly inside a split of the same orientation (its children are merged into the parent instead).
+
+def FindParent(root: LayoutNode, node: LayoutNode) -> tuple[Optional[SplitNode], int]:
+	""" Returns the split containing `node` and its index there; (None, -1) for the root (or if not found). """
+	for candidate in IterNodes(root):
+		if isinstance(candidate, SplitNode):
+			for idx, child in enumerate(candidate.children):
+				if child is node:
+					return candidate, idx
+	return None, -1
+
+def _replaceNode(page: 'Page', old: LayoutNode, new: LayoutNode) -> None:
+	if page.root is old:
+		page.root = new
+		return
+	parent, idx = FindParent(page.root, old)
+	if parent is not None:
+		parent.children[idx] = new
+
+def NormalizeLayout(node: LayoutNode) -> LayoutNode:
+	""" Returns the normalized tree: single-child splits are replaced by their child, and splits nested in a split of
+	the same orientation are merged into it (their sizes are dropped, the space is shared equally). """
+	if isinstance(node, PanelNode):
+		return node
+	children: list[LayoutNode] = list()
+	merged: bool = False
+	for child in map(NormalizeLayout, node.children):
+		if isinstance(child, SplitNode) and child.orientation == node.orientation:
+			children.extend(child.children)
+			merged = True
+		else:
+			children.append(child)
+	if len(children) == 1:
+		return children[0]
+	node.children = children
+	if merged or len(node.sizes) != len(children):
+		node.sizes = []
+	return node
+
+def InsertNextTo(page: 'Page', target: LayoutNode, newNode: LayoutNode, orientation: str) -> None:
+	""" Places `newNode` right of ('h') or below ('v') `target`: within target's split if it has that orientation,
+	otherwise target and the new node get a new split of that orientation. """
+	parent, idx = FindParent(page.root, target)
+	if parent is not None and parent.orientation == orientation:
+		parent.children.insert(idx + 1, newNode)
+		parent.sizes = []
+	else:
+		_replaceNode(page, target, SplitNode(orientation, [target, newNode]))
+	page.root = NormalizeLayout(page.root)
+
+def RemoveNode(page: 'Page', target: LayoutNode) -> bool:
+	""" Removes a node from the page layout. The root can't be removed (remove the page instead). """
+	parent, idx = FindParent(page.root, target)
+	if parent is None:
+		return False
+	parent.children.pop(idx)
+	parent.sizes = []
+	page.root = NormalizeLayout(page.root)
+	return True
+
+def MoveNode(page: 'Page', target: LayoutNode, delta: int) -> bool:
+	""" Moves a node within its split (towards the start for delta < 0). """
+	parent, idx = FindParent(page.root, target)
+	newIdx: int = idx + delta
+	if parent is None or not (0 <= newIdx < len(parent.children)):
+		return False
+	parent.children.insert(newIdx, parent.children.pop(idx))
+	if len(parent.sizes) == len(parent.children):
+		parent.sizes.insert(newIdx, parent.sizes.pop(idx))
+	return True
+
+def FlipSplit(page: 'Page', split: SplitNode) -> None:
+	""" Switches a split between side by side and stacked. """
+	split.orientation = 'v' if split.orientation == 'h' else 'h'
+	page.root = NormalizeLayout(page.root)
 
 ##############################################################################
 ################################# Workspace ##################################
@@ -178,7 +269,7 @@ class Page:
 		root: Optional[LayoutNode] = DeserializeNode(data.get('root'))
 		if root is None:
 			return None
-		return Page(pageID, root, title, color)
+		return Page(pageID, NormalizeLayout(root), title, color)
 
 class Workspace:
 	""" What the main window shows: an ordered list of pages, plus the menu items. """
@@ -317,11 +408,12 @@ class Workspace:
 			if page.id in seenPages:
 				page.id = MakeNodeID()
 			seenPages.add(page.id)
-		seenPanels: set[str] = set()
-		for panel in self.IterPanels():
-			if panel.id in seenPanels:
-				panel.id = MakeNodeID()
-			seenPanels.add(panel.id)
+		seenNodes: set[str] = set()  # panel and split IDs (they key the table states and the splitter sizes)
+		for page in self.pages:
+			for node in IterNodes(page.root):
+				if node.id in seenNodes:
+					node.id = MakeNodeID()
+				seenNodes.add(node.id)
 
 	@staticmethod
 	def FromLegacy(pluginID: str, legacy: QAVMWorkspace) -> Workspace:

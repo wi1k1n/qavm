@@ -300,12 +300,15 @@ class MainWindow(QMainWindow):
 
 		splitter = QSplitter(Qt.Orientation.Horizontal if node.orientation == 'h' else Qt.Orientation.Vertical)
 		splitter.setChildrenCollapsible(False)
+		splitter.setObjectName(f'split:{node.id}')
 		titles: list[str] = []
 		sizes: list[int] = []
 		for childIdx, child in enumerate(node.children):
 			childWidget, childTitle = self._createNodeWidget(state, child)
 			if childWidget is None:
 				continue
+			if isinstance(child, PanelNode):
+				childWidget = self._wrapWithCaption(childWidget, childTitle)  # tells the views of a split apart
 			splitter.addWidget(childWidget)
 			titles.append(childTitle)
 			if childIdx < len(node.sizes):
@@ -313,9 +316,48 @@ class MainWindow(QMainWindow):
 		if splitter.count() == 0:
 			splitter.deleteLater()
 			return None, ''
-		if len(sizes) == splitter.count() and any(sizes):
+		if splitter.count() == 1:
+			# The other views are unavailable (e.g. plugin not loaded): show the remaining one as is
+			only: QWidget = splitter.widget(0)
+			only.setParent(None)
+			splitter.deleteLater()
+			return only, titles[0]
+
+		# Sizes: the ones the user dragged to (UI state), else the initial ones of the layout, else equal
+		draggedSizes: list[int] = self.qavmSettings.GetWorkspaceSplitterSizes(self.workspaceUID, node.id)
+		if len(draggedSizes) == splitter.count() and any(draggedSizes):
+			splitter.setSizes(draggedSizes)
+		elif len(sizes) == splitter.count() and any(sizes):
 			splitter.setSizes(sizes)
+		else:
+			splitter.setSizes([1000] * splitter.count())  # equal shares (scaled to the actual size by Qt)
+		splitter.splitterMoved.connect(partial(self._onSplitterMoved, node.id, splitter))
 		return splitter, ' | '.join(t for t in titles if t)
+
+	def _wrapWithCaption(self, widget: QWidget, caption: str) -> QWidget:
+		container = QWidget()
+		layout = QVBoxLayout(container)
+		layout.setContentsMargins(0, 0, 0, 0)
+		layout.setSpacing(2)
+		label = QLabel(caption)
+		label.setObjectName('PanelCaption')
+		label.setStyleSheet('QLabel#PanelCaption { font-weight: bold; padding: 2px 4px; }')
+		layout.addWidget(label)
+		layout.addWidget(widget, 1)
+		# Keep the tags palette working: it looks for the software of the current view on the page widget
+		if (swHandler := getattr(widget, 'swHandler', None)) is not None:
+			container.swHandler = swHandler
+		return container
+
+	def _onSplitterMoved(self, splitID: str, splitter: QSplitter, *_):
+		""" Remembers the sizes the user dragged a split to (UI state, so presets stay untouched). """
+		self.qavmSettings.SetWorkspaceSplitterSizes(self.workspaceUID, splitID, splitter.sizes())
+		if not hasattr(self, '_saveSettingsTimer'):
+			self._saveSettingsTimer = QTimer(self)
+			self._saveSettingsTimer.setSingleShot(True)
+			self._saveSettingsTimer.setInterval(1000)
+			self._saveSettingsTimer.timeout.connect(self.qavmSettings.Save)
+		self._saveSettingsTimer.start()  # debounced: dragging emits many moves
 
 	def _createPanelWidget(self, state: '_ViewsBuildState', panel: PanelNode) -> tuple[QWidget | None, str]:
 		if not panel.sources:

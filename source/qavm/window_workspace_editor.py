@@ -19,8 +19,9 @@ from PyQt6.QtWidgets import (
 
 from qavm.manager_plugin import PluginManager, SoftwareHandler
 from qavm.manager_workspaces import (
-	Workspace, Page, PanelNode, SplitNode, LayoutNode, IterPanels, MakeNodeID, PanelKindOfViewUID,
+	Workspace, Page, PanelNode, SplitNode, LayoutNode, IterPanels, IterNodes, MakeNodeID, PanelKindOfViewUID,
 	GetViewDisplayName, GetAvailableViewUIDs, GetAvailableMenuItemUIDs, ResolveSoftwareHandlersOfUIDs,
+	FindParent, InsertNextTo, RemoveNode, MoveNode, FlipSplit,
 )
 
 import qavm.logs as logs
@@ -50,7 +51,7 @@ class WorkspaceEditorDialog(QDialog):
 		""" Edits `workspace` in place (pass a working copy, see WorkspaceManager.CreateEditableCopy). """
 		super().__init__(parent)
 		self.setWindowTitle(title)
-		self.resize(960, 680)
+		self.resize(980, 780)
 
 		self.workspace: Workspace = workspace
 		self.pluginManager: PluginManager = pluginManager
@@ -103,10 +104,6 @@ class WorkspaceEditorDialog(QDialog):
 		self.addPageButton.setToolTip('Adds the selected view as a new page (tab); double-click does the same')
 		self.addPageButton.clicked.connect(lambda: self._addPageFromView(self.viewsTree.currentItem()))
 		buttonsLayout.addWidget(self.addPageButton)
-		self.replaceViewButton = QPushButton('Show in selected page')
-		self.replaceViewButton.setToolTip('Replaces the content of the selected page with the selected view')
-		self.replaceViewButton.clicked.connect(self._replaceSelectedPageView)
-		buttonsLayout.addWidget(self.replaceViewButton)
 		buttonsLayout.addStretch()
 		layout.addLayout(buttonsLayout)
 		return panel
@@ -146,18 +143,6 @@ class WorkspaceEditorDialog(QDialog):
 		self._populatePages(selectPageID=page.id)
 		self._refreshAutomaticMenuItems()
 
-	def _replaceSelectedPageView(self) -> None:
-		page: Optional[Page] = self._selectedPage()
-		viewUID: str = self._selectedViewUID()
-		kind: Optional[str] = PanelKindOfViewUID(viewUID)
-		if page is None or not kind:
-			return
-		if isinstance(page.root, PanelNode):
-			page.root.kind, page.root.sources = kind, [viewUID]
-		else:
-			page.root = PanelNode(MakeNodeID(), kind, [viewUID])
-		self._populatePages(selectPageID=page.id)
-		self._refreshAutomaticMenuItems()
 
 	# ######################################################################
 	# ################################ Pages ###############################
@@ -205,11 +190,164 @@ class WorkspaceEditorDialog(QDialog):
 		colorLayout.addStretch()
 		form.addRow('Color:', colorRow)
 
-		self.contentLabel = QLabel()
-		self.contentLabel.setWordWrap(True)
-		form.addRow('Content:', self.contentLabel)
+		self.layoutTree = QTreeWidget()
+		self.layoutTree.setHeaderHidden(True)
+		self.layoutTree.setMinimumHeight(110)
+		self.layoutTree.setToolTip('The views of the page. Split a page by adding a view right of or below the selected one.')
+		self.layoutTree.currentItemChanged.connect(lambda *_: self._onLayoutSelectionChanged())
+		form.addRow('Layout:', self.layoutTree)
+
+		def buttonsRow(*buttons: QPushButton) -> QWidget:
+			row = QWidget()
+			rowLayout = QHBoxLayout(row)
+			rowLayout.setContentsMargins(0, 0, 0, 0)
+			for button in buttons:
+				rowLayout.addWidget(button)
+			rowLayout.addStretch()
+			return row
+
+		self.addRightButton = QPushButton('Add right')
+		self.addRightButton.setToolTip('Shows the view selected on the left next to (right of) the selected view')
+		self.addRightButton.clicked.connect(lambda: self._addViewNextToSelected('h'))
+		self.addBelowButton = QPushButton('Add below')
+		self.addBelowButton.setToolTip('Shows the view selected on the left below the selected view')
+		self.addBelowButton.clicked.connect(lambda: self._addViewNextToSelected('v'))
+		self.replaceViewButton = QPushButton('Replace')
+		self.replaceViewButton.setToolTip('Replaces the selected view with the view selected on the left')
+		self.replaceViewButton.clicked.connect(self._replaceSelectedView)
+		form.addRow('', buttonsRow(self.addRightButton, self.addBelowButton, self.replaceViewButton))
+
+		self.earlierButton = QPushButton('Earlier')
+		self.earlierButton.setToolTip('Moves the selected view left / up within its split')
+		self.earlierButton.clicked.connect(lambda: self._moveSelectedNode(-1))
+		self.laterButton = QPushButton('Later')
+		self.laterButton.setToolTip('Moves the selected view right / down within its split')
+		self.laterButton.clicked.connect(lambda: self._moveSelectedNode(+1))
+		self.flipButton = QPushButton('Flip')
+		self.flipButton.setToolTip('Switches the split between side by side and stacked')
+		self.flipButton.clicked.connect(self._flipSelectedSplit)
+		self.removeViewButton = QPushButton('Remove view')
+		self.removeViewButton.clicked.connect(self._removeSelectedNode)
+		form.addRow('', buttonsRow(self.earlierButton, self.laterButton, self.flipButton, self.removeViewButton))
+
+		self.captionEdit = QLineEdit()
+		self.captionEdit.setToolTip('Shown above the view when the page is split')
+		self.captionEdit.textEdited.connect(self._onCaptionEdited)
+		form.addRow('View caption:', self.captionEdit)
 		layout.addWidget(self.pageGroup)
 		return panel
+
+	# ----------------------------- Page layout -----------------------------
+	def _describeLayoutNode(self, node: LayoutNode) -> str:
+		if isinstance(node, PanelNode):
+			return self._describeNode(node)
+		return 'Side by side' if node.orientation == 'h' else 'Stacked'
+
+	def _populateLayoutTree(self, selectNodeID: str = '') -> None:
+		page: Optional[Page] = self._selectedPage()
+		self.layoutTree.blockSignals(True)
+		self.layoutTree.clear()
+		found: list[QTreeWidgetItem] = []
+		if page is not None:
+			def addNode(node: LayoutNode, parentItem: QTreeWidgetItem | None) -> QTreeWidgetItem:
+				item = QTreeWidgetItem([self._describeLayoutNode(node)])
+				item.setData(0, ROLE_UID, node.id)
+				if parentItem is None:
+					self.layoutTree.addTopLevelItem(item)
+				else:
+					parentItem.addChild(item)
+				if node.id == selectNodeID:
+					found.append(item)
+				if isinstance(node, SplitNode):
+					for child in node.children:
+						addNode(child, item)
+				return item
+			rootItem: QTreeWidgetItem = addNode(page.root, None)
+			self.layoutTree.expandAll()
+			self.layoutTree.setCurrentItem(found[0] if found else rootItem)
+		self.layoutTree.blockSignals(False)
+		self._onLayoutSelectionChanged()
+
+	def _selectedNode(self) -> Optional[LayoutNode]:
+		page: Optional[Page] = self._selectedPage()
+		if page is None:
+			return None
+		item: QTreeWidgetItem | None = self.layoutTree.currentItem()
+		nodeID: str = (item.data(0, ROLE_UID) or '') if item is not None else ''
+		return next((node for node in IterNodes(page.root) if node.id == nodeID), page.root)
+
+	def _onLayoutSelectionChanged(self) -> None:
+		node: Optional[LayoutNode] = self._selectedNode()
+		isPanel: bool = isinstance(node, PanelNode)
+		self._updatingPageForm = True
+		self.captionEdit.setEnabled(isPanel)
+		self.captionEdit.setText(node.title if isPanel else '')
+		self.captionEdit.setPlaceholderText(GetViewDisplayName(node.sources[0], self.pluginManager) if isPanel and node.sources else '')
+		self._updatingPageForm = False
+		self._updateButtons()
+
+	def _afterLayoutEdit(self, page: Page, selectNodeID: str) -> None:
+		self._populatePages(selectPageID=page.id, selectNodeID=selectNodeID)
+		self._refreshAutomaticMenuItems()
+
+	def _addViewNextToSelected(self, orientation: str) -> None:
+		page: Optional[Page] = self._selectedPage()
+		node: Optional[LayoutNode] = self._selectedNode()
+		viewUID: str = self._selectedViewUID()
+		kind: Optional[str] = PanelKindOfViewUID(viewUID)
+		if page is None or node is None or not kind:
+			return
+		newPanel = PanelNode(MakeNodeID(), kind, [viewUID])
+		InsertNextTo(page, node, newPanel, orientation)
+		self._afterLayoutEdit(page, newPanel.id)
+
+	def _replaceSelectedView(self) -> None:
+		page: Optional[Page] = self._selectedPage()
+		node: Optional[LayoutNode] = self._selectedNode()
+		viewUID: str = self._selectedViewUID()
+		kind: Optional[str] = PanelKindOfViewUID(viewUID)
+		if page is None or not isinstance(node, PanelNode) or not kind:
+			return
+		node.kind, node.sources = kind, [viewUID]
+		self._afterLayoutEdit(page, node.id)
+
+	def _moveSelectedNode(self, delta: int) -> None:
+		page: Optional[Page] = self._selectedPage()
+		node: Optional[LayoutNode] = self._selectedNode()
+		if page is not None and node is not None and MoveNode(page, node, delta):
+			self._afterLayoutEdit(page, node.id)
+
+	def _flipSelectedSplit(self) -> None:
+		page: Optional[Page] = self._selectedPage()
+		node: Optional[LayoutNode] = self._selectedNode()
+		if page is None or node is None:
+			return
+		split: Optional[SplitNode] = node if isinstance(node, SplitNode) else FindParent(page.root, node)[0]
+		if split is not None:
+			FlipSplit(page, split)
+			self._afterLayoutEdit(page, node.id)
+
+	def _removeSelectedNode(self) -> None:
+		page: Optional[Page] = self._selectedPage()
+		node: Optional[LayoutNode] = self._selectedNode()
+		if page is None or node is None:
+			return
+		parent, _ = FindParent(page.root, node)
+		if RemoveNode(page, node):
+			self._afterLayoutEdit(page, parent.id if parent is not None else '')
+
+	def _onCaptionEdited(self, text: str) -> None:
+		node: Optional[LayoutNode] = self._selectedNode()
+		page: Optional[Page] = self._selectedPage()
+		if self._updatingPageForm or not isinstance(node, PanelNode) or page is None:
+			return
+		node.title = text.strip()
+		if (item := self.layoutTree.currentItem()) is not None:
+			item.setText(0, self._describeLayoutNode(node))
+		pageItem: QListWidgetItem | None = self.pagesList.currentItem()
+		if pageItem is not None and not page.title:
+			pageItem.setText(self._defaultPageTitle(page))
+		self.titleEdit.setPlaceholderText(self._defaultPageTitle(page))
 
 	def _describeNode(self, node: LayoutNode) -> str:
 		if isinstance(node, PanelNode):
@@ -222,7 +360,7 @@ class WorkspaceEditorDialog(QDialog):
 		titles: list[str] = [panel.title or (GetViewDisplayName(panel.sources[0], self.pluginManager) if panel.sources else '') for panel in IterPanels(page.root)]
 		return ' | '.join(t for t in titles if t)
 
-	def _populatePages(self, selectPageID: str = '') -> None:
+	def _populatePages(self, selectPageID: str = '', selectNodeID: str = '') -> None:
 		currentID: str = selectPageID or (page.id if (page := self._selectedPage()) else '')
 		self.pagesList.blockSignals(True)
 		self.pagesList.clear()
@@ -239,7 +377,7 @@ class WorkspaceEditorDialog(QDialog):
 		self.pagesList.blockSignals(False)
 		rows: list[int] = [i for i, page in enumerate(self.workspace.pages) if page.id == currentID]
 		self.pagesList.setCurrentRow(rows[0] if rows else (0 if self.workspace.pages else -1))
-		self._updatePageForm()
+		self._updatePageForm(selectNodeID)
 
 	def _selectedPage(self) -> Optional[Page]:
 		item: QListWidgetItem | None = self.pagesList.currentItem() if hasattr(self, 'pagesList') else None
@@ -271,7 +409,7 @@ class WorkspaceEditorDialog(QDialog):
 		self._populatePages(selectPageID=nextID)
 		self._refreshAutomaticMenuItems()
 
-	def _updatePageForm(self) -> None:
+	def _updatePageForm(self, selectNodeID: str = '') -> None:
 		page: Optional[Page] = self._selectedPage()
 		self._updatingPageForm = True
 		self.pageGroup.setEnabled(page is not None)
@@ -279,9 +417,8 @@ class WorkspaceEditorDialog(QDialog):
 		self.titleEdit.setPlaceholderText(self._defaultPageTitle(page) if page else '')
 		self.colorButton.setIcon(MakeColorIcon(page.color, 12) if page else QIcon())
 		self.clearColorButton.setEnabled(bool(page and page.color))
-		self.contentLabel.setText(self._describeNode(page.root) if page else '')
 		self._updatingPageForm = False
-		self._updateButtons()
+		self._populateLayoutTree(selectNodeID)
 
 	def _updateButtons(self) -> None:
 		page: Optional[Page] = self._selectedPage()
@@ -291,7 +428,16 @@ class WorkspaceEditorDialog(QDialog):
 		self.removeButton.setEnabled(page is not None)
 		hasView: bool = bool(self._selectedViewUID())
 		self.addPageButton.setEnabled(hasView)
-		self.replaceViewButton.setEnabled(hasView and page is not None)
+
+		node: Optional[LayoutNode] = self._selectedNode() if page is not None else None
+		parent, idx = FindParent(page.root, node) if page is not None and node is not None else (None, -1)
+		self.addRightButton.setEnabled(hasView and node is not None)
+		self.addBelowButton.setEnabled(hasView and node is not None)
+		self.replaceViewButton.setEnabled(hasView and isinstance(node, PanelNode))
+		self.earlierButton.setEnabled(parent is not None and idx > 0)
+		self.laterButton.setEnabled(parent is not None and idx < len(parent.children) - 1)
+		self.flipButton.setEnabled(isinstance(node, SplitNode) or parent is not None)
+		self.removeViewButton.setEnabled(parent is not None)
 
 	def _onTitleEdited(self, text: str) -> None:
 		if self._updatingPageForm or (page := self._selectedPage()) is None:

@@ -268,6 +268,23 @@ class QAVMGlobalSettings(BaseSettings):
 		state['last_opened_page'] = pageID
 		self.SetWorkspaceState(wsUID, state)
 
+	def GetWorkspaceSplitterSizes(self, wsUID: str, splitID: str) -> list[int]:
+		""" The sizes the user dragged a split of the workspace to ([] if none). """
+		allSizes = self.GetWorkspaceState(wsUID).get('splitter_sizes', {})
+		sizes = allSizes.get(splitID, []) if isinstance(allSizes, dict) else []
+		return list(sizes) if isinstance(sizes, list) and all(isinstance(s, int) and s >= 0 for s in sizes) else []
+
+	def SetWorkspaceSplitterSizes(self, wsUID: str, splitID: str, sizes: list[int]) -> None:
+		if not wsUID or not splitID:
+			return
+		state = self.GetWorkspaceState(wsUID)
+		allSizes = state.get('splitter_sizes', {})
+		if not isinstance(allSizes, dict):
+			allSizes = {}
+		allSizes[splitID] = [int(s) for s in sizes]
+		state['splitter_sizes'] = allSizes
+		self.SetWorkspaceState(wsUID, state)
+
 	def GetWorkspaceTableViewState(self, wsUID: str, panelID: str) -> dict[str, Any]:
 		tableViews = self.GetWorkspaceState(wsUID).get('table_views', {})
 		if not isinstance(tableViews, dict):
