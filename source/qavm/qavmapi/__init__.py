@@ -188,6 +188,14 @@ class BaseSettings(QObject):
 			return
 		print(f'ERROR: Unknown settings entry "{key}". Cannot set value.')  # TODO: use logger instead
 
+def _DisconnectSafely(signal, slot) -> None:
+	""" Disconnects `slot` from `signal`, ignoring a connection (or object) that is already gone, e.g. during
+	application teardown: an exception escaping a Qt slot (here: a `destroyed` handler) aborts the process. """
+	try:
+		signal.disconnect(slot)
+	except (TypeError, RuntimeError):
+		pass
+
 class SoftwareBaseSettings(BaseSettings):
 	""" Base class for software settings. Contains basic implementation for settings that are common for all software. """
 	CONTAINER_QAVM_DEFAULTS: dict[str, Any] = {
@@ -218,7 +226,7 @@ class SoftwareBaseSettings(BaseSettings):
 		qavmSettings.settingChanged.connect(self._updateSearchPathsEvaluatedWidget)
 		
 		# Hence, need to ensure it's disconnected when the widget is destroyed
-		self.searchPathsWidget.destroyed.connect(partial(qavmSettings.settingChanged.disconnect, self._updateSearchPathsEvaluatedWidget))
+		self.searchPathsWidget.destroyed.connect(partial(_DisconnectSafely, qavmSettings.settingChanged, self._updateSearchPathsEvaluatedWidget))
 
 		layout.addWidget(self.searchPathsWidget, 1)
 
@@ -304,7 +312,7 @@ class SoftwareBaseSettings(BaseSettings):
 
 		self._updateSearchOptionsDisplay()
 		qavmSettings.settingChanged.connect(self._onGlobalSettingChangedForOptions)
-		self.searchPathsWidget.destroyed.connect(partial(qavmSettings.settingChanged.disconnect, self._onGlobalSettingChangedForOptions))
+		self.searchPathsWidget.destroyed.connect(partial(_DisconnectSafely, qavmSettings.settingChanged, self._onGlobalSettingChangedForOptions))
 
 		return [('Common', widget)]
 	

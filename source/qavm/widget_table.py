@@ -1,4 +1,5 @@
 from functools import partial
+from typing import Optional
 
 from PyQt6.QtCore import Qt, QMargins, QPoint, QRect, pyqtSignal, QTimer
 from PyQt6.QtGui import QAction, QIcon, QKeySequence, QCursor, QColor, QBrush, QPainter, QPen, QPolygon, QMouseEvent, QPaintEvent
@@ -20,7 +21,7 @@ from qavm.window_about import AboutDialog
 
 from qavm.qavmapi import (
 	BaseDescriptor, BaseSettings, BaseTileBuilder, BaseTableBuilder,
-	BaseCustomView, SoftwareBaseSettings, BaseMenuItem, BaseBuilder, TableColumnInfo
+	BaseCustomView, SoftwareBaseSettings, BaseMenuItem, BaseBuilder, TableColumnInfo, GetTableColumnKey
 )
 from qavm.qavmapi.utils import PlatformMacOS, PlatformWindows, PlatformLinux
 from qavm.qavmapi.gui import TagBubblesFlowWidget, GetThemeData, IsThemeDark
@@ -795,70 +796,100 @@ class MyTableWidget(QTableWidget):
 			self._applyFilters()
 			self.horizontalHeader().viewport().update()
 
+	VIEW_STATE_VERSION: int = 2  # 2: columns are identified by their key (1: by their index)
+
+	def _columnKeys(self) -> list[str]:
+		""" The (unique) key of each data column, see qavmapi.GetTableColumnKey. The persisted view state refers to
+		columns by key rather than by index, so it survives columns being added / removed / reordered (e.g. a
+		software joining a joint table, or a plugin update adding a column). """
+		keys: list[str] = []
+		for col, info in enumerate(self._tableInfos):
+			key: str = GetTableColumnKey(info)
+			keys.append(f'{key}#{col}' if key in keys else key)
+		return keys
+
 	def GetViewState(self) -> dict:
 		""" Returns the persistable UI state of the table (sorting, column order/visibility/widths). """
 		header = self.horizontalHeader()
-		dataColumnCount: int = len(self._tableInfos)  # exclude the hidden descIdx column
-		columnWidths: dict[str, int] = {}
-		columnHidden: dict[str, bool] = {}
-		for col in range(dataColumnCount):
-			columnWidths[str(col)] = self.columnWidth(col)
-			columnHidden[str(col)] = self.isColumnHidden(col)
-		# Logical indices ordered by their current visual position (data columns only).
-		columnOrder: list[int] = sorted(range(dataColumnCount), key=lambda c: header.visualIndex(c))
+		keys: list[str] = self._columnKeys()  # data columns only (excludes the hidden descIdx column)
+		sortSection: int = header.sortIndicatorSection()
 		return {
-			'sort_column': header.sortIndicatorSection(),
+			'version': self.VIEW_STATE_VERSION,
+			'sort_key': keys[sortSection] if 0 <= sortSection < len(keys) else '',
 			'sort_order': header.sortIndicatorOrder().value,
-			'column_widths': columnWidths,
-			'column_hidden': columnHidden,
-			'column_order': columnOrder,
+			'columns': {key: {'width': self.columnWidth(col), 'hidden': self.isColumnHidden(col)} for col, key in enumerate(keys)},
+			'column_order': [keys[col] for col in sorted(range(len(keys)), key=header.visualIndex)],  # in visual order
+		}
+
+	def _viewStateFromLegacy(self, state: dict) -> dict:
+		""" Converts a view state persisted by index (before column keys) to the key based one, assuming the columns
+		are still the ones it was saved for. """
+		keys: list[str] = self._columnKeys()
+		def keyOf(col) -> Optional[str]:
+			try:
+				col = int(col)
+			except (ValueError, TypeError):
+				return None
+			return keys[col] if 0 <= col < len(keys) else None
+		columns: dict[str, dict] = {}
+		for prop, legacyKey in (('width', 'column_widths'), ('hidden', 'column_hidden')):
+			values = state.get(legacyKey, {})
+			for col, value in (values.items() if isinstance(values, dict) else []):
+				if (key := keyOf(col)) is not None:
+					columns.setdefault(key, {})[prop] = value
+		order = state.get('column_order', None)
+		return {
+			'version': self.VIEW_STATE_VERSION,
+			'sort_key': keyOf(state.get('sort_column', -1)) or '',
+			'sort_order': state.get('sort_order', None),
+			'columns': columns,
+			'column_order': [key for key in map(keyOf, order) if key] if isinstance(order, list) else None,
 		}
 
 	def ApplyViewState(self, state: dict):
-		""" Restores a previously persisted UI state (sorting, column order/visibility/widths). """
+		""" Restores a previously persisted UI state (sorting, column order/visibility/widths). Columns the state
+		doesn't know (e.g. new ones) keep their default width and are placed next to their predecessor. """
 		if not isinstance(state, dict):
 			return
+		if state.get('version') != self.VIEW_STATE_VERSION:
+			state = self._viewStateFromLegacy(state)
 		header = self.horizontalHeader()
-		dataColumnCount: int = len(self._tableInfos)
+		keys: list[str] = self._columnKeys()
+		colOfKey: dict[str, int] = {key: col for col, key in enumerate(keys)}
 
-		# Column order (data columns only): place each logical index at its saved visual position.
+		# Column order: the saved order of the known columns, unknown ones right after their logical predecessor
 		columnOrder = state.get('column_order', None)
 		if isinstance(columnOrder, list):
-			visualPos: int = 0
-			for logicalIdx in columnOrder:
-				if not isinstance(logicalIdx, int) or not (0 <= logicalIdx < dataColumnCount):
-					continue
-				currentVisual: int = header.visualIndex(logicalIdx)
+			order: list[int] = []
+			for key in columnOrder:
+				if isinstance(key, str) and key in colOfKey and colOfKey[key] not in order:
+					order.append(colOfKey[key])
+			for col in range(len(keys)):
+				if col not in order:
+					order.insert(order.index(col - 1) + 1 if col > 0 else 0, col)
+			for visualPos, col in enumerate(order):
+				currentVisual: int = header.visualIndex(col)
 				if currentVisual != -1 and currentVisual != visualPos:
 					header.moveSection(currentVisual, visualPos)
-				visualPos += 1
 
-		columnWidths = state.get('column_widths', {})
-		if isinstance(columnWidths, dict):
-			for colStr, width in columnWidths.items():
-				try:
-					col = int(colStr)
-				except (ValueError, TypeError):
-					continue
-				if 0 <= col < dataColumnCount and isinstance(width, int) and width > 0:
-					header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
-					self.setColumnWidth(col, width)
+		columns = state.get('columns', {})
+		for key, props in (columns.items() if isinstance(columns, dict) else []):
+			col: int | None = colOfKey.get(key)
+			if col is None or not isinstance(props, dict):
+				continue
+			width = props.get('width')
+			if isinstance(width, int) and width > 0:
+				header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+				self.setColumnWidth(col, width)
+			hidden = props.get('hidden')
+			if isinstance(hidden, bool):
+				self.setColumnHidden(col, hidden)
 
-		columnHidden = state.get('column_hidden', {})
-		if isinstance(columnHidden, dict):
-			for colStr, hidden in columnHidden.items():
-				try:
-					col = int(colStr)
-				except (ValueError, TypeError):
-					continue
-				if 0 <= col < dataColumnCount and isinstance(hidden, bool):
-					self.setColumnHidden(col, hidden)
-
-		sortColumn = state.get('sort_column', -1)
+		sortCol: int | None = colOfKey.get(state.get('sort_key') or '')
 		sortOrder = state.get('sort_order', None)
-		if isinstance(sortColumn, int) and 0 <= sortColumn < dataColumnCount and sortOrder is not None:
-			order = Qt.SortOrder.AscendingOrder if sortOrder == Qt.SortOrder.AscendingOrder.value else Qt.SortOrder.DescendingOrder
-			self.sortByColumn(sortColumn, order)
+		if sortCol is not None and sortOrder is not None:
+			qtSortOrder = Qt.SortOrder.AscendingOrder if sortOrder == Qt.SortOrder.AscendingOrder.value else Qt.SortOrder.DescendingOrder
+			self.sortByColumn(sortCol, qtSortOrder)
 
 
 	def _onUpdateTableRowRequired(self):
