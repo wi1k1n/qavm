@@ -710,6 +710,43 @@ class CopyPath(Op):
 
 @RegisterOp
 @dataclass
+class MovePath(Op):
+	""" Moves / renames a file, folder or link (links are moved as links). The destination must not exist. Typical use:
+	disabling a file by renaming it (e.g. x.json -> x.json.disabled). """
+	TYPE: ClassVar[str] = 'move_path'
+	src: str = ''
+	dst: str = ''
+
+	def Describe(self) -> str:
+		if os.path.dirname(os.path.abspath(self.src)) == os.path.dirname(os.path.abspath(self.dst)):
+			return f'Rename {self.src} -> {os.path.basename(self.dst)}'
+		return f'Move {self.src} -> {self.dst}'
+
+	def Paths(self) -> list[str]:
+		return [self.src, self.dst]
+
+	def Simulate(self, sim: _Sim) -> list[str]:
+		problems: list[str] = _parentProblem(sim, self.dst)
+		srcState: str = sim.State(self.src)
+		if srcState == 'absent':
+			problems.append(f'Can\'t move {self.src}: it does not exist')
+		if sim.Exists(self.dst):
+			problems.append(f'Can\'t move to {self.dst}: something exists there')
+		sim.Set(self.dst, srcState if srcState != 'absent' else 'file', LinkTarget(self.src) if srcState == 'link' and IsLink(self.src) else '')
+		sim.Set(self.src, 'absent')
+		return problems
+
+	def Apply(self, ctx: OpContext) -> Op:
+		if not os.path.lexists(self.src):
+			raise FileNotFoundError(f'Can\'t move {self.src}: it does not exist')
+		if os.path.lexists(self.dst):
+			raise FileExistsError(f'Can\'t move to {self.dst}: something exists there')
+		MoveTree(self.src, self.dst)
+		return MovePath(self.dst, self.src)
+
+
+@RegisterOp
+@dataclass
 class SetEnvVar(Op):
 	""" Sets (value) or removes (value None) a persistent environment variable of the 'user' or 'system' scope. """
 	TYPE: ClassVar[str] = 'set_env_var'
