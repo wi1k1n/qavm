@@ -336,6 +336,10 @@ def GetQAVMDescriptorDataFilepath() -> Path:
 	"""Returns the path to the QAVM descriptor data file (app-versioned). For example: C:\\Users\\myself\\AppData\\Roaming\\qavm\\0.4.0\\descdata.json"""
 	return GetQAVMDataPath()/'descdata.json'
 
+def GetQAVMWorkspacesDataFilepath() -> Path:
+	"""Returns the path to the QAVM user workspaces file (app-versioned). For example: C:\\Users\\myself\\AppData\\Roaming\\qavm\\0.4.0\\workspaces.json"""
+	return GetQAVMDataPath()/'workspaces.json'
+
 # TODO: consider having %APPDATA%/qavm/<version>/data folder for this type of data
 def GetQAVMTagsDataFilepath() -> Path:
 	"""Returns the path to the QAVM tags data file (app-versioned). For example: C:\\Users\\myself\\AppData\\Roaming\\qavm\\0.4.0\\tagsdata.json"""

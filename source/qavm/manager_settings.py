@@ -144,7 +144,8 @@ class QAVMGlobalSettings(BaseSettings):
 		'app_theme': gui_utils.GetDefaultTheme(),
 		'search_paths_global': [],
 		# hideOnClose
-		'workspace_last': {},
+		'workspace_last': {},  # legacy (snapshot of the last workspace), migrated to 'workspace_last_uid' by WorkspaceManager
+		'workspace_last_uid': '',  # UID of the last opened workspace (see manager_workspaces)
 		'search_paths_global_depth': 1, # How many levels of subfolders to include in global search paths
 		'search_paths_global_dont_dive_after_match': True, # Whether to include subfolders of a matched search path in global search paths or not
 		'workspaces_favorites': [], # List of favorite workspace IDs
@@ -168,11 +169,20 @@ class QAVMGlobalSettings(BaseSettings):
 	def GetSettingsVersion(self) -> int:
 		return 1
 	
-	def GetWorkspaceLast(self) -> QAVMWorkspace:
-		return QAVMWorkspace.Deserialize(self.GetSetting('workspace_last'))
-	
-	def SetWorkspaceLast(self, workspace: QAVMWorkspace | None) -> None:
-		self.SetSetting('workspace_last', workspace.Serialize() if workspace else {})
+	def GetWorkspaceLastUID(self) -> str:
+		uid = self.GetSetting('workspace_last_uid')
+		return uid if isinstance(uid, str) else ''
+
+	def SetWorkspaceLastUID(self, uid: str) -> None:
+		self.SetSetting('workspace_last_uid', uid or '')
+
+	def GetLegacyWorkspaceLast(self) -> dict[str, Any]:
+		""" The snapshot of the last workspace as persisted before workspace UIDs existed (for migration only). """
+		data = self.GetSetting('workspace_last')
+		return data if isinstance(data, dict) else {}
+
+	def ClearLegacyWorkspaceLast(self) -> None:
+		self.SetSetting('workspace_last', {})
 
 	def GetAppTheme(self) -> str:
 		return self.GetSetting('app_theme')
@@ -219,6 +229,19 @@ class QAVMGlobalSettings(BaseSettings):
 
 
 	# ----------------------------- Per-workspace UI state -----------------------------
+	# Keyed by workspace UID. A state holds 'last_opened_page' (page ID) and 'table_views' (panel ID -> table state).
+	def GetAllWorkspaceStates(self) -> dict[str, Any]:
+		states = self.GetSetting('workspace_states')
+		return dict(states) if isinstance(states, dict) else {}
+
+	def SetAllWorkspaceStates(self, states: dict[str, Any]) -> None:
+		self.SetSetting('workspace_states', states)
+
+	def RemoveWorkspaceState(self, wsUID: str) -> None:
+		states = self.GetAllWorkspaceStates()
+		if states.pop(wsUID, None) is not None:
+			self.SetAllWorkspaceStates(states)
+
 	def GetWorkspaceState(self, wsID: str) -> dict[str, Any]:
 		""" Returns the persisted UI state for the given workspace (empty dict if none). """
 		states = self.GetSetting('workspace_states')
@@ -236,32 +259,49 @@ class QAVMGlobalSettings(BaseSettings):
 		states[wsID] = state
 		self.SetSetting('workspace_states', states)
 
-	def GetWorkspaceLastOpenedTab(self, wsID: str) -> int:
-		tab = self.GetWorkspaceState(wsID).get('last_opened_tab', 0)
-		return tab if isinstance(tab, int) else 0
+	def GetWorkspaceLastOpenedPage(self, wsUID: str) -> str:
+		pageID = self.GetWorkspaceState(wsUID).get('last_opened_page', '')
+		return pageID if isinstance(pageID, str) else ''
 
-	def SetWorkspaceLastOpenedTab(self, wsID: str, index: int) -> None:
-		state = self.GetWorkspaceState(wsID)
-		state['last_opened_tab'] = index
-		self.SetWorkspaceState(wsID, state)
+	def SetWorkspaceLastOpenedPage(self, wsUID: str, pageID: str) -> None:
+		state = self.GetWorkspaceState(wsUID)
+		state['last_opened_page'] = pageID
+		self.SetWorkspaceState(wsUID, state)
 
-	def GetWorkspaceTableViewState(self, wsID: str, viewUID: str) -> dict[str, Any]:
-		tableViews = self.GetWorkspaceState(wsID).get('table_views', {})
+	def GetWorkspaceSplitterSizes(self, wsUID: str, splitID: str) -> list[int]:
+		""" The sizes the user dragged a split of the workspace to ([] if none). """
+		allSizes = self.GetWorkspaceState(wsUID).get('splitter_sizes', {})
+		sizes = allSizes.get(splitID, []) if isinstance(allSizes, dict) else []
+		return list(sizes) if isinstance(sizes, list) and all(isinstance(s, int) and s >= 0 for s in sizes) else []
+
+	def SetWorkspaceSplitterSizes(self, wsUID: str, splitID: str, sizes: list[int]) -> None:
+		if not wsUID or not splitID:
+			return
+		state = self.GetWorkspaceState(wsUID)
+		allSizes = state.get('splitter_sizes', {})
+		if not isinstance(allSizes, dict):
+			allSizes = {}
+		allSizes[splitID] = [int(s) for s in sizes]
+		state['splitter_sizes'] = allSizes
+		self.SetWorkspaceState(wsUID, state)
+
+	def GetWorkspaceTableViewState(self, wsUID: str, panelID: str) -> dict[str, Any]:
+		tableViews = self.GetWorkspaceState(wsUID).get('table_views', {})
 		if not isinstance(tableViews, dict):
 			return {}
-		viewState = tableViews.get(viewUID, {})
+		viewState = tableViews.get(panelID, {})
 		return viewState if isinstance(viewState, dict) else {}
 
-	def SetWorkspaceTableViewState(self, wsID: str, viewUID: str, viewState: dict[str, Any]) -> None:
-		if not wsID or not viewUID:
+	def SetWorkspaceTableViewState(self, wsUID: str, panelID: str, viewState: dict[str, Any]) -> None:
+		if not wsUID or not panelID:
 			return
-		state = self.GetWorkspaceState(wsID)
+		state = self.GetWorkspaceState(wsUID)
 		tableViews = state.get('table_views', {})
 		if not isinstance(tableViews, dict):
 			tableViews = {}
-		tableViews[viewUID] = viewState
+		tableViews[panelID] = viewState
 		state['table_views'] = tableViews
-		self.SetWorkspaceState(wsID, state)
+		self.SetWorkspaceState(wsUID, state)
 
 	# ----------------------------- Main window / docks state -----------------------------
 	def GetMainWindowState(self) -> str:
@@ -639,12 +679,28 @@ class SettingsManager:
 		if swHandler in self.softwareSettings:
 			self.softwareSettings[swHandler].Save()
 
-	def LoadWorkspaceSoftwareSettings(self, workspace: QAVMWorkspace) -> None:
-		""" Loads the software settings for the workspace views. """
+	def LoadAllSoftwareSettings(self, pluginManager: PluginManager) -> None:
+		""" Loads the settings of every software of every loaded plugin, regardless of the workspace. Loading settings
+		is cheap, and they are needed beyond the current workspace: software interfaces used across softwares, and
+		configuring a software (e.g. its search paths) before it is added to a workspace. """
+		for pluginID, softwareID, swHandler in pluginManager.GetSoftwareHandlers():
+			try:
+				self.LoadSoftwareSettings(swHandler)
+			except Exception:
+				logger.exception(f'Failed to load settings for software {pluginID}#{softwareID}')
+
+	def SaveAllSoftwareSettings(self) -> None:
+		for swHandler in self.softwareSettings:
+			self.SaveSoftwareSettings(swHandler)
+
+	def LoadWorkspaceSoftwareSettings(self, workspace) -> None:
+		""" Loads the settings of the softwares the workspace needs, unless they are already loaded (all software
+		settings are loaded at startup, see LoadAllSoftwareSettings, so this is normally a no-op). """
 		if not workspace or workspace.IsEmpty():
 			return
-		sfHandlers, notFoundPlugins = workspace.GetInvolvedSoftwareHandlers()
-		if notFoundPlugins:
-			logger.warning(f'Plugins not found while loading workspace software settings: {notFoundPlugins}')
-		for swHandler in sfHandlers:
-			self.LoadSoftwareSettings(swHandler)
+		swHandlers, notFound = workspace.GetScanSoftwareHandlers()
+		if notFound:
+			logger.warning(f'Workspace items not found while loading workspace software settings: {notFound}')
+		for swHandler in swHandlers:
+			if swHandler not in self.softwareSettings:
+				self.LoadSoftwareSettings(swHandler)

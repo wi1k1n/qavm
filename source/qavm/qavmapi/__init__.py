@@ -188,6 +188,14 @@ class BaseSettings(QObject):
 			return
 		print(f'ERROR: Unknown settings entry "{key}". Cannot set value.')  # TODO: use logger instead
 
+def _DisconnectSafely(signal, slot) -> None:
+	""" Disconnects `slot` from `signal`, ignoring a connection (or object) that is already gone, e.g. during
+	application teardown: an exception escaping a Qt slot (here: a `destroyed` handler) aborts the process. """
+	try:
+		signal.disconnect(slot)
+	except (TypeError, RuntimeError):
+		pass
+
 class SoftwareBaseSettings(BaseSettings):
 	""" Base class for software settings. Contains basic implementation for settings that are common for all software. """
 	CONTAINER_QAVM_DEFAULTS: dict[str, Any] = {
@@ -218,7 +226,7 @@ class SoftwareBaseSettings(BaseSettings):
 		qavmSettings.settingChanged.connect(self._updateSearchPathsEvaluatedWidget)
 		
 		# Hence, need to ensure it's disconnected when the widget is destroyed
-		self.searchPathsWidget.destroyed.connect(partial(qavmSettings.settingChanged.disconnect, self._updateSearchPathsEvaluatedWidget))
+		self.searchPathsWidget.destroyed.connect(partial(_DisconnectSafely, qavmSettings.settingChanged, self._updateSearchPathsEvaluatedWidget))
 
 		layout.addWidget(self.searchPathsWidget, 1)
 
@@ -304,7 +312,7 @@ class SoftwareBaseSettings(BaseSettings):
 
 		self._updateSearchOptionsDisplay()
 		qavmSettings.settingChanged.connect(self._onGlobalSettingChangedForOptions)
-		self.searchPathsWidget.destroyed.connect(partial(qavmSettings.settingChanged.disconnect, self._onGlobalSettingChangedForOptions))
+		self.searchPathsWidget.destroyed.connect(partial(_DisconnectSafely, qavmSettings.settingChanged, self._onGlobalSettingChangedForOptions))
 
 		return [('Common', widget)]
 	
@@ -501,7 +509,11 @@ class QualifierIdentificationConfig(object):
 		return fileContents
 
 class BaseQualifier(object):
-	""" Base class for software qualifiers. Qualifier is used to identify the software (e.g. based on the directory contents) """
+	""" Base class for software qualifiers. Qualifier is used to identify the software (e.g. based on the directory contents)
+
+	Threading: QAVM scans the software on a background (non-GUI) thread. `ProcessSearchPaths`, `GetIdentificationConfig`
+	and `Identify` are called from that thread, so they must not create or touch any GUI objects (QWidget, QPixmap,
+	QIcon, message boxes, ...) and should only read settings. Shared caches must be guarded by locks. """
 	def __init__(self):
 		pass
 
@@ -518,7 +530,13 @@ class BaseQualifier(object):
 		return True
 
 class BaseDescriptor(QObject):
-	""" Base class for software descriptors. Descriptor is used to represent the software among other plugin parts, such as TileBuilder, TableBuilder, ContextMenu, etc. """
+	""" Base class for software descriptors. Descriptor is used to represent the software among other plugin parts, such as TileBuilder, TableBuilder, ContextMenu, etc.
+
+	Threading: descriptors are constructed on a background (non-GUI) thread while QAVM scans the software, and are
+	moved to the GUI thread afterwards. Hence `__init__` must not create or touch any GUI objects (QWidget, QPixmap,
+	QIcon, message boxes, ...; QImage is fine) and should only read settings. Shared caches must be guarded by locks.
+	On the other hand, `__init__` is the right place for expensive non-GUI work (parsing files, running tools,
+	extracting icons to files, ...): table/tile builders run on the GUI thread and should stay cheap. """
 	updated_old = pyqtSignal()  # this is deprecated, DONT REMOVE: keep until overhaul is done
 	descDataUpdated = pyqtSignal()  # data in the corresponding BaseDescriptorData has changed
 
@@ -653,6 +671,29 @@ class BaseTileBuilder(BaseBuilder):
 		""" Creates a tile widget for the descriptor. """
 		return QLabel(str(descriptor.dirPath), parent)
 
+class TableColumnKey:
+	""" Standard semantic column keys (see TableColumnInfo.key). Columns with the same key are merged into one column
+	when tables of several softwares are shown as one joint table, so use these for the common columns. """
+	ICON = 'icon'
+	NAME = 'name'  # e.g. the folder name
+	VERSION = 'version'
+	DATE_INSTALLED = 'date_installed'
+	DATE_CREATED = 'date_created'
+	TAGS = 'tags'
+	NOTES = 'notes'
+	PATH = 'path'
+
+	# The title of a merged column whose tables title it differently (e.g. 'Note' / 'Notes')
+	TITLES: dict[str, str] = {
+		ICON: '', NAME: 'Folder name', VERSION: 'Version', DATE_INSTALLED: 'Installed date',
+		DATE_CREATED: 'Created date', TAGS: 'Tags', NOTES: 'Notes', PATH: 'Path',
+	}
+
+def GetTableColumnKey(info: 'TableColumnInfo') -> str:
+	""" The column's semantic key: its explicit key, or its normalized title ('Installed date' -> 'installed_date'). """
+	key: str = getattr(info, 'key', '') or ''
+	return key or '_'.join(str(info.title).strip().lower().split())
+
 class TableColumnInfo(object):
 	def __init__(self,
 			  title: str,
@@ -661,7 +702,8 @@ class TableColumnInfo(object):
 			  minWidth: int = 0,
 			  defaultWidth: int = 0,
 			  isResizable: bool = True,
-			  getFilterTargets: Optional[Callable[[BaseDescriptor], list]] = None
+			  getFilterTargets: Optional[Callable[[BaseDescriptor], list]] = None,
+			  key: str = '',
 			  ):
 		"""
 		- getFilterTargets: optional callback `getFilterTargets(desc) -> list` returning the filter targets
@@ -670,6 +712,9 @@ class TableColumnInfo(object):
 		  identity used for de-duplication and compliance checks (for string targets the string itself is
 		  the key). A descriptor stays visible under an active filter when any of its target keys is
 		  selected. When the callback is None the column is not filterable (the default).
+		- key: the semantic identity of the column (see TableColumnKey). When tables of several softwares are shown
+		  as one joint table, columns with the same key become one column. Defaults to the normalized title.
+		  (Plugins supporting older QAVM versions can set the `key` attribute after construction instead.)
 		"""
 		self.title = title
 		self.cellDataGetter = cellDataGetter
@@ -678,6 +723,7 @@ class TableColumnInfo(object):
 		self.defaultWidth = defaultWidth
 		self.isResizable = isResizable
 		self.getFilterTargets = getFilterTargets  # None -> column not filterable
+		self.key: str = key
 
 class BaseTableBuilder(BaseBuilder):
 	def GetItemDelegateClass(self) -> QStyledItemDelegate.__class__:
@@ -775,8 +821,26 @@ def CheckQAVMSoftwareInterface(interface: BaseSoftwareInterface, attrName: str, 
 	return True
 
 def GetQAVMCurrentWorkspaceId() -> Optional[str]:
+	""" Prefer GetQAVMCurrentWorkspaceSoftwareUIDs()/IsQAVMSoftwareInCurrentWorkspace(): checking for specific
+	workspace IDs doesn't work for workspaces composed by the user. """
 	qtApp: QCoreApplication | None = QApplication.instance()
 	if qtApp is None or type(qtApp).__name__ != 'QAVMApp' or not hasattr(qtApp, 'GetWorkspace'):
 		# logger.error("Couldn't get QAVM current workspace ID")
 		return None
 	return qtApp.GetWorkspace().GetID()
+
+def GetQAVMCurrentWorkspaceSoftwareUIDs() -> set[str]:
+	""" Returns the softwares shown in the current workspace (i.e. having views or menu items in it), as a set of
+	'<pluginID>#<softwareID>' strings. Empty set outside of QAVM. """
+	qtApp: QCoreApplication | None = QApplication.instance()
+	if qtApp is None or type(qtApp).__name__ != 'QAVMApp' or not hasattr(qtApp, 'GetWorkspace'):
+		return set()
+	workspace = qtApp.GetWorkspace()
+	if workspace is None or not hasattr(workspace, 'GetSourceSoftwareHandlers'):
+		return set()
+	swHandlers, _ = workspace.GetSourceSoftwareHandlers()
+	return {f'{swHandler.pluginID}#{swHandler.GetID()}' for swHandler in swHandlers}
+
+def IsQAVMSoftwareInCurrentWorkspace(pluginID: str, softwareID: str) -> bool:
+	""" Whether the given software is shown in the current workspace (see GetQAVMCurrentWorkspaceSoftwareUIDs). """
+	return f'{pluginID}#{softwareID}' in GetQAVMCurrentWorkspaceSoftwareUIDs()

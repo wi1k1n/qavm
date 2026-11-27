@@ -1,4 +1,5 @@
 from functools import partial
+from typing import Optional
 
 from PyQt6.QtCore import Qt, QMargins, QPoint, QRect, pyqtSignal, QTimer
 from PyQt6.QtGui import QAction, QIcon, QKeySequence, QCursor, QColor, QBrush, QPainter, QPen, QPolygon, QMouseEvent, QPaintEvent
@@ -20,12 +21,13 @@ from qavm.window_about import AboutDialog
 
 from qavm.qavmapi import (
 	BaseDescriptor, BaseSettings, BaseTileBuilder, BaseTableBuilder,
-	BaseCustomView, SoftwareBaseSettings, BaseMenuItem, BaseBuilder, TableColumnInfo
+	BaseCustomView, SoftwareBaseSettings, BaseMenuItem, BaseBuilder, TableColumnInfo, GetTableColumnKey
 )
 from qavm.qavmapi.utils import PlatformMacOS, PlatformWindows, PlatformLinux
 from qavm.qavmapi.gui import TagBubblesFlowWidget, GetThemeData, IsThemeDark
 from qavm.utils_gui import FlowLayout
 from qavm.utils_widgets import PopulateContextMenuTagsAndNotes, AssignTagUIDToDescriptorWithScopeCheck, TAG_MIME_TYPE, ShowDynamicContextMenu, CallBuilderGetContextMenu
+from qavm.joint_views import JointTableBuilder
 from qavm.qavm_version import GetBuildVersion, GetPackageVersion, GetQAVMVersion, GetQAVMVersionVariant
 
 import qavm.logs as logs
@@ -317,16 +319,23 @@ class MyTableWidget(QTableWidget):
 	doubleClickedRight = pyqtSignal(int, int, Qt.KeyboardModifier)  # row, col, modifiers
 	doubleClickedMiddle = pyqtSignal(int, int, Qt.KeyboardModifier)  # row, col, modifiers
 
-	def __init__(self, descs: list[BaseDescriptor], tableBuilder: BaseTableBuilder, swHandler: SoftwareHandler, viewUID: str, parent: QMainWindow):
+	def __init__(self, descs: list[BaseDescriptor], tableBuilder: BaseTableBuilder, swHandler: SoftwareHandler, viewUID: str, parent: QMainWindow,
+			  deferPopulate: bool = False):
+		""" With deferPopulate=True the rows are not filled in the constructor: the caller must exhaust
+		IterPopulate() (e.g. in chunks from the event loop, to keep the GUI responsive). """
 		super().__init__(parent)
-		
+
 		self.mainWindow: QMainWindow = parent
 		self.swHandler: SoftwareHandler = swHandler
-		self.viewUID: str = viewUID
+		self.viewUID: str = viewUID  # the (source) view UID; also the tags context
+		self.panelID: str = viewUID  # the workspace panel showing this table (keys the persisted table state)
 
 		self.setAcceptDrops(True)  # accept tag bubbles dragged from the Tags palette
 
 		self._setupTable(descs, tableBuilder, parent)
+		if not deferPopulate:
+			for _ in self.IterPopulate():
+				pass
 
 	def dragEnterEvent(self, event):
 		if event.mimeData().hasFormat(TAG_MIME_TYPE):
@@ -358,8 +367,14 @@ class MyTableWidget(QTableWidget):
 			event.ignore()
 			return
 		desc: BaseDescriptor = self._descs[descIdx]
-		AssignTagUIDToDescriptorWithScopeCheck(desc, tagUID, self.swHandler.pluginID, self.swHandler.GetID(), self.viewUID, self)
+		AssignTagUIDToDescriptorWithScopeCheck(desc, tagUID, *self._tagsContext(desc), self)
 		event.acceptProposedAction()
+
+	def _tagsContext(self, desc: BaseDescriptor) -> tuple[str, str, str]:
+		""" (pluginID, softwareID, viewUID) the tags of the descriptor are scoped to: its own software/view in a joint table. """
+		if isinstance(self._tableBuilder, JointTableBuilder):
+			return self._tableBuilder.GetTagsContext(desc)
+		return self.swHandler.pluginID, self.swHandler.GetID(), self.viewUID
 
 	def _tagUnderCursor(self, viewportPos: QPoint) -> BaseTagImpl | None:
 		""" Returns the tag whose bubble is under `viewportPos` (the context-menu position), or None. """
@@ -507,7 +522,7 @@ class MyTableWidget(QTableWidget):
 				desc: BaseDescriptor = descs[descIdx]
 				tagUnderCursor: BaseTagImpl | None = self._tagUnderCursor(pos)
 				def populate(menu: QMenu) -> QMenu:
-					PopulateContextMenuTagsAndNotes(menu, desc, self.mainWindow, self, self.swHandler.pluginID, self.swHandler.GetID(), self.viewUID, tagUnderCursor)
+					PopulateContextMenuTagsAndNotes(menu, desc, self.mainWindow, self, *self._tagsContext(desc), tagUnderCursor)
 					return menu
 				def buildMenu(modifiers: Qt.KeyboardModifier) -> QMenu | None:
 					menu = CallBuilderGetContextMenu(tableBuilder, desc, modifiers)
@@ -519,17 +534,31 @@ class MyTableWidget(QTableWidget):
 					return menu
 				ShowDynamicContextMenu(buildMenu, updateMenu, QCursor.pos())
 
+		self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+		self.customContextMenuRequested.connect(showContextMenu)
+
+	def IterPopulate(self):
+		""" Generator filling the table row by row; yields (rowsDone, rowsTotal) after each row and finalizes the
+		table setup (column widths, row heights) once all rows are populated. """
+		descs: list[BaseDescriptor] = self._descs
+		total: int = len(descs)
 		for r, desc in enumerate(descs):
 			self._populateRow(r, desc, r)
 			# Connect to the bound method (a QObject slot) rather than a partial so Qt auto-disconnects
 			# this connection when the widget is destroyed (e.g. on workspace switch). Otherwise the
 			# descriptor outlives the widget and keeps firing into a deleted widget/mainWindow.
 			desc.descDataUpdated.connect(self._onUpdateTableRowRequired)
+			yield r + 1, total
+		self._finalizeSetup()
+
+	def _finalizeSetup(self):
+		header: MyTableViewHeader = self.horizontalHeader()
+		headersCount: int = len(self._tableInfos)
 
 		# Apply per-column widths info after items are populated
 		header.SetSectionMinimumWidths(list(map(lambda info: info.minWidth, self._tableInfos)))
 		colDefaultWidths: list[int] = list(map(lambda info: info.defaultWidth, self._tableInfos))
-		if len(colDefaultWidths) == len(headers):
+		if len(colDefaultWidths) == headersCount:
 			for col, defW in enumerate(colDefaultWidths):
 				if defW > 0:
 					header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
@@ -541,9 +570,6 @@ class MyTableWidget(QTableWidget):
 		header.sectionResized.connect(self._onSectionResized)
 		header.sortIndicatorChanged.connect(self._onSortIndicatorChanged)
 		self._recomputeAllRowHeights()
-
-		self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-		self.customContextMenuRequested.connect(showContextMenu)
 
 	def _applyRowSelectionStyle(self):
 		""" Forces a single, uniform selection color for the whole row.
@@ -770,70 +796,100 @@ class MyTableWidget(QTableWidget):
 			self._applyFilters()
 			self.horizontalHeader().viewport().update()
 
+	VIEW_STATE_VERSION: int = 2  # 2: columns are identified by their key (1: by their index)
+
+	def _columnKeys(self) -> list[str]:
+		""" The (unique) key of each data column, see qavmapi.GetTableColumnKey. The persisted view state refers to
+		columns by key rather than by index, so it survives columns being added / removed / reordered (e.g. a
+		software joining a joint table, or a plugin update adding a column). """
+		keys: list[str] = []
+		for col, info in enumerate(self._tableInfos):
+			key: str = GetTableColumnKey(info)
+			keys.append(f'{key}#{col}' if key in keys else key)
+		return keys
+
 	def GetViewState(self) -> dict:
 		""" Returns the persistable UI state of the table (sorting, column order/visibility/widths). """
 		header = self.horizontalHeader()
-		dataColumnCount: int = len(self._tableInfos)  # exclude the hidden descIdx column
-		columnWidths: dict[str, int] = {}
-		columnHidden: dict[str, bool] = {}
-		for col in range(dataColumnCount):
-			columnWidths[str(col)] = self.columnWidth(col)
-			columnHidden[str(col)] = self.isColumnHidden(col)
-		# Logical indices ordered by their current visual position (data columns only).
-		columnOrder: list[int] = sorted(range(dataColumnCount), key=lambda c: header.visualIndex(c))
+		keys: list[str] = self._columnKeys()  # data columns only (excludes the hidden descIdx column)
+		sortSection: int = header.sortIndicatorSection()
 		return {
-			'sort_column': header.sortIndicatorSection(),
+			'version': self.VIEW_STATE_VERSION,
+			'sort_key': keys[sortSection] if 0 <= sortSection < len(keys) else '',
 			'sort_order': header.sortIndicatorOrder().value,
-			'column_widths': columnWidths,
-			'column_hidden': columnHidden,
-			'column_order': columnOrder,
+			'columns': {key: {'width': self.columnWidth(col), 'hidden': self.isColumnHidden(col)} for col, key in enumerate(keys)},
+			'column_order': [keys[col] for col in sorted(range(len(keys)), key=header.visualIndex)],  # in visual order
+		}
+
+	def _viewStateFromLegacy(self, state: dict) -> dict:
+		""" Converts a view state persisted by index (before column keys) to the key based one, assuming the columns
+		are still the ones it was saved for. """
+		keys: list[str] = self._columnKeys()
+		def keyOf(col) -> Optional[str]:
+			try:
+				col = int(col)
+			except (ValueError, TypeError):
+				return None
+			return keys[col] if 0 <= col < len(keys) else None
+		columns: dict[str, dict] = {}
+		for prop, legacyKey in (('width', 'column_widths'), ('hidden', 'column_hidden')):
+			values = state.get(legacyKey, {})
+			for col, value in (values.items() if isinstance(values, dict) else []):
+				if (key := keyOf(col)) is not None:
+					columns.setdefault(key, {})[prop] = value
+		order = state.get('column_order', None)
+		return {
+			'version': self.VIEW_STATE_VERSION,
+			'sort_key': keyOf(state.get('sort_column', -1)) or '',
+			'sort_order': state.get('sort_order', None),
+			'columns': columns,
+			'column_order': [key for key in map(keyOf, order) if key] if isinstance(order, list) else None,
 		}
 
 	def ApplyViewState(self, state: dict):
-		""" Restores a previously persisted UI state (sorting, column order/visibility/widths). """
+		""" Restores a previously persisted UI state (sorting, column order/visibility/widths). Columns the state
+		doesn't know (e.g. new ones) keep their default width and are placed next to their predecessor. """
 		if not isinstance(state, dict):
 			return
+		if state.get('version') != self.VIEW_STATE_VERSION:
+			state = self._viewStateFromLegacy(state)
 		header = self.horizontalHeader()
-		dataColumnCount: int = len(self._tableInfos)
+		keys: list[str] = self._columnKeys()
+		colOfKey: dict[str, int] = {key: col for col, key in enumerate(keys)}
 
-		# Column order (data columns only): place each logical index at its saved visual position.
+		# Column order: the saved order of the known columns, unknown ones right after their logical predecessor
 		columnOrder = state.get('column_order', None)
 		if isinstance(columnOrder, list):
-			visualPos: int = 0
-			for logicalIdx in columnOrder:
-				if not isinstance(logicalIdx, int) or not (0 <= logicalIdx < dataColumnCount):
-					continue
-				currentVisual: int = header.visualIndex(logicalIdx)
+			order: list[int] = []
+			for key in columnOrder:
+				if isinstance(key, str) and key in colOfKey and colOfKey[key] not in order:
+					order.append(colOfKey[key])
+			for col in range(len(keys)):
+				if col not in order:
+					order.insert(order.index(col - 1) + 1 if col > 0 else 0, col)
+			for visualPos, col in enumerate(order):
+				currentVisual: int = header.visualIndex(col)
 				if currentVisual != -1 and currentVisual != visualPos:
 					header.moveSection(currentVisual, visualPos)
-				visualPos += 1
 
-		columnWidths = state.get('column_widths', {})
-		if isinstance(columnWidths, dict):
-			for colStr, width in columnWidths.items():
-				try:
-					col = int(colStr)
-				except (ValueError, TypeError):
-					continue
-				if 0 <= col < dataColumnCount and isinstance(width, int) and width > 0:
-					header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
-					self.setColumnWidth(col, width)
+		columns = state.get('columns', {})
+		for key, props in (columns.items() if isinstance(columns, dict) else []):
+			col: int | None = colOfKey.get(key)
+			if col is None or not isinstance(props, dict):
+				continue
+			width = props.get('width')
+			if isinstance(width, int) and width > 0:
+				header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+				self.setColumnWidth(col, width)
+			hidden = props.get('hidden')
+			if isinstance(hidden, bool):
+				self.setColumnHidden(col, hidden)
 
-		columnHidden = state.get('column_hidden', {})
-		if isinstance(columnHidden, dict):
-			for colStr, hidden in columnHidden.items():
-				try:
-					col = int(colStr)
-				except (ValueError, TypeError):
-					continue
-				if 0 <= col < dataColumnCount and isinstance(hidden, bool):
-					self.setColumnHidden(col, hidden)
-
-		sortColumn = state.get('sort_column', -1)
+		sortCol: int | None = colOfKey.get(state.get('sort_key') or '')
 		sortOrder = state.get('sort_order', None)
-		if isinstance(sortColumn, int) and 0 <= sortColumn < dataColumnCount and sortOrder is not None:
-			order = Qt.SortOrder.AscendingOrder if sortOrder == Qt.SortOrder.AscendingOrder.value else Qt.SortOrder.DescendingOrder
-			self.sortByColumn(sortColumn, order)
+		if sortCol is not None and sortOrder is not None:
+			qtSortOrder = Qt.SortOrder.AscendingOrder if sortOrder == Qt.SortOrder.AscendingOrder.value else Qt.SortOrder.DescendingOrder
+			self.sortByColumn(sortCol, qtSortOrder)
 
 
 	def _onUpdateTableRowRequired(self):

@@ -46,7 +46,8 @@ class FlowLayout(QLayout):
 			return self._items.pop(index)
 
 	def expandingDirections(self):
-		return Qt.Orientations(0)
+		# Qt.Orientations (PyQt5) doesn't exist in PyQt6: raising here (inside a Qt virtual) aborts the process
+		return Qt.Orientation(0)
 
 	def hasHeightForWidth(self):
 		return True
