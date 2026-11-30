@@ -1,7 +1,7 @@
 """
 The descriptor picker (qavmapi.PickQAVMDescriptor): lets the user choose a descriptor in the real QAVM table views of
 one or more softwares (same builders, columns, tags and saved sorting/widths as in the workspace), plus optional
-plugin provided tabs (e.g. "Dev locations", "Browse...").
+plugin provided tabs (e.g. "Browse...").
 """
 from __future__ import annotations
 
