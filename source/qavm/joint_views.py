@@ -1,6 +1,6 @@
 """
 Joint views: one table (or tiles view) showing the descriptors of several source views, possibly of different
-softwares (e.g. Revit + Vectorworks in one table).
+softwares (e.g. Software A + Software B in one table).
 
 JointTableBuilder / JointTileBuilder present the sources as a single builder to MyTableWidget / TilesWidget:
 - columns are merged by their semantic key (TableColumnInfo.key, see qavmapi.TableColumnKey); a column only some
