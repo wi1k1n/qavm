@@ -60,7 +60,7 @@ def MakeNodeID() -> str:
 	return uuid.uuid4().hex[:12]
 
 def GetViewDisplayName(viewUID: str, pluginManager: PluginManager) -> str:
-	""" A human readable name of a view, e.g. 'Redshift Table' (+ the view ID if the software has several views of
+	""" A human readable name of a view, e.g. 'Software A Table' (+ the view ID if the software has several views of
 	that kind). Doesn't instantiate the view builder. """
 	kind: Optional[str] = PanelKindOfViewUID(viewUID)
 	plugin: QAVMPlugin | None = pluginManager.GetPlugin(viewUID)
@@ -75,7 +75,7 @@ def GetViewDisplayName(viewUID: str, pluginManager: PluginManager) -> str:
 	return name
 
 def GetPanelDisplayName(panel: 'PanelNode', pluginManager: PluginManager) -> str:
-	""" A human readable name of a panel's content: 'Revit Table', or 'Revit + Vectorworks Table' for joint views. """
+	""" A human readable name of a panel's content: 'Software A Table', or 'Software A + Software B Table' for joint views. """
 	if len(panel.sources) == 1:
 		return GetViewDisplayName(panel.sources[0], pluginManager)
 	names: list[str] = list()

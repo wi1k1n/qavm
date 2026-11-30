@@ -3,7 +3,7 @@ Workspace editor: composes a workspace from the views all plugins provide.
 
 Three columns: the available views (plugin > software > view) | the tabs of the workspace, in order | the selected
 tab: its title, color and layout (a tree of views, split side by side or stacked; a view may join several sources,
-e.g. one table of Revit + Vectorworks). The dialog edits a working copy, see WorkspaceManager.CreateEditableCopy /
+e.g. one table of Software A + Software B). The dialog edits a working copy, see WorkspaceManager.CreateEditableCopy /
 CommitEdited: editing a template stores a new user workspace.
 """
 from __future__ import annotations
