@@ -3,7 +3,8 @@ Workspaces: what the main window shows.
 
 A workspace is an ordered list of pages (the main window tabs). Each page holds a layout tree whose nodes are either
 - a panel: one view (table / tiles / custom) showing the descriptors of one or more source views, or
-- a split: several nodes side by side (horizontal) or stacked (vertical).
+- a split: several nodes side by side (horizontal) or stacked (vertical), or
+- a tab group: several nodes shown as tabs, one at a time.
 
 Workspaces have two origins:
 - templates: generated on every start from the workspaces registered by plugins (RegisterPluginWorkspaces), so plugin
@@ -127,7 +128,33 @@ class SplitNode:
 		return {'type': self.TYPE, 'id': self.id, 'orientation': self.orientation, 'sizes': list(self.sizes),
 				'children': [child.Serialize() for child in self.children]}
 
-LayoutNode = Union[PanelNode, SplitNode]
+class TabsNode:
+	""" Child nodes shown as tabs, one at a time. """
+	TYPE: str = 'tabs'
+
+	def __init__(self, children: list[LayoutNode] | None = None, titles: list[str] | None = None, nodeID: str = '') -> None:
+		self.id: str = nodeID or MakeNodeID()  # keys the persisted current tab
+		self.children: list[LayoutNode] = list(children or [])
+		self.titles: list[str] = list(titles or [])  # per child, '' -> default title (derived from the child)
+		self.FitTitles()
+
+	def FitTitles(self) -> None:
+		""" Pads / cuts the titles to one per child. """
+		self.titles = (self.titles + [''] * len(self.children))[:len(self.children)]
+
+	def GetTitle(self, idx: int) -> str:
+		return self.titles[idx] if 0 <= idx < len(self.titles) else ''
+
+	def Serialize(self) -> dict[str, Any]:
+		self.FitTitles()
+		return {'type': self.TYPE, 'id': self.id, 'titles': list(self.titles),
+				'children': [child.Serialize() for child in self.children]}
+
+LayoutNode = Union[PanelNode, SplitNode, TabsNode]
+GroupNode = Union[SplitNode, TabsNode]  # the nodes having children
+
+def IsGroupNode(node: Any) -> bool:
+	return isinstance(node, (SplitNode, TabsNode))
 
 def DeserializeNode(data: Any) -> Optional[LayoutNode]:
 	""" Builds a layout node from its serialized form. Invalid nodes are dropped (and logged). """
@@ -156,13 +183,32 @@ def DeserializeNode(data: Any) -> Optional[LayoutNode]:
 			return children[0]  # a split with a single child is just that child
 		nodeID = data.get('id', '')
 		return SplitNode(orientation, children, sizes, nodeID if isinstance(nodeID, str) else '')
+	if nodeType == TabsNode.TYPE:
+		titles, childrenData = data.get('titles', []), data.get('children')
+		if not isinstance(childrenData, list):
+			logger.error(f'Invalid workspace tabs: {data!r}')
+			return None
+		if not isinstance(titles, list):
+			titles = []
+		titles = [title if isinstance(title, str) else '' for title in titles]
+		children, childTitles = list(), list()
+		for idx, childData in enumerate(childrenData):
+			if (child := DeserializeNode(childData)) is not None:  # keep the titles of the valid children
+				children.append(child)
+				childTitles.append(titles[idx] if idx < len(titles) else '')
+		if not children:
+			return None
+		if len(children) == 1:
+			return children[0]  # a tab group with a single child is just that child
+		nodeID = data.get('id', '')
+		return TabsNode(children, childTitles, nodeID if isinstance(nodeID, str) else '')
 	logger.error(f'Unknown workspace layout node type: {data!r}')
 	return None
 
 def IterPanels(node: Optional[LayoutNode]) -> Iterator[PanelNode]:
 	if isinstance(node, PanelNode):
 		yield node
-	elif isinstance(node, SplitNode):
+	elif IsGroupNode(node):
 		for child in node.children:
 			yield from IterPanels(child)
 
@@ -171,24 +217,29 @@ def IterNodes(node: Optional[LayoutNode]) -> Iterator[LayoutNode]:
 	if node is None:
 		return
 	yield node
-	if isinstance(node, SplitNode):
+	if IsGroupNode(node):
 		for child in node.children:
 			yield from IterNodes(child)
 
 ##############################################################################
 ############################ Layout tree editing #############################
 ##############################################################################
-# Operations on the layout tree of a page. They keep the tree normalized: no split with less than two children, and
-# no split directly inside a split of the same orientation (its children are merged into the parent instead).
+# Operations on the layout tree of a page. They keep the tree normalized: no group (split / tabs) with less than two
+# children, no split directly inside a split of the same orientation and no tab group directly inside a tab group
+# (their children are merged into the parent instead).
 
-def FindParent(root: LayoutNode, node: LayoutNode) -> tuple[Optional[SplitNode], int]:
-	""" Returns the split containing `node` and its index there; (None, -1) for the root (or if not found). """
+def FindParent(root: LayoutNode, node: LayoutNode) -> tuple[Optional[GroupNode], int]:
+	""" Returns the group (split or tabs) containing `node` and its index there; (None, -1) for the root (or if not found). """
 	for candidate in IterNodes(root):
-		if isinstance(candidate, SplitNode):
+		if IsGroupNode(candidate):
 			for idx, child in enumerate(candidate.children):
 				if child is node:
 					return candidate, idx
 	return None, -1
+
+def IsInTabs(root: LayoutNode, node: LayoutNode) -> bool:
+	""" Whether the node is a tab of a tab group. """
+	return isinstance(FindParent(root, node)[0], TabsNode)
 
 def _replaceNode(page: 'Page', old: LayoutNode, new: LayoutNode) -> None:
 	if page.root is old:
@@ -199,9 +250,25 @@ def _replaceNode(page: 'Page', old: LayoutNode, new: LayoutNode) -> None:
 		parent.children[idx] = new
 
 def NormalizeLayout(node: LayoutNode) -> LayoutNode:
-	""" Returns the normalized tree: single-child splits are replaced by their child, and splits nested in a split of
-	the same orientation are merged into it (their sizes are dropped, the space is shared equally). """
+	""" Returns the normalized tree: single-child groups are replaced by their child, splits nested in a split of the
+	same orientation are merged into it (their sizes are dropped, the space is shared equally), and tab groups nested
+	in a tab group are merged into it (keeping their tab titles). """
 	if isinstance(node, PanelNode):
+		return node
+	if isinstance(node, TabsNode):
+		node.FitTitles()
+		tabs: list[LayoutNode] = list()
+		titles: list[str] = list()
+		for child, title in zip(map(NormalizeLayout, node.children), node.titles):
+			if isinstance(child, TabsNode):
+				tabs.extend(child.children)
+				titles.extend(child.titles)
+			else:
+				tabs.append(child)
+				titles.append(title)
+		if len(tabs) == 1:
+			return tabs[0]
+		node.children, node.titles = tabs, titles
 		return node
 	children: list[LayoutNode] = list()
 	merged: bool = False
@@ -219,10 +286,17 @@ def NormalizeLayout(node: LayoutNode) -> LayoutNode:
 	return node
 
 def InsertNextTo(page: 'Page', target: LayoutNode, newNode: LayoutNode, orientation: str) -> None:
-	""" Places `newNode` right of ('h') or below ('v') `target`: within target's split if it has that orientation,
-	otherwise target and the new node get a new split of that orientation. """
+	""" Places `newNode` right of ('h') or below ('v') `target`, or as the tab after it ('tabs'): within target's
+	group if it is of that kind, otherwise target and the new node get a new group of that kind. """
 	parent, idx = FindParent(page.root, target)
-	if parent is not None and parent.orientation == orientation:
+	if orientation == TabsNode.TYPE:
+		if isinstance(parent, TabsNode):
+			parent.FitTitles()
+			parent.children.insert(idx + 1, newNode)
+			parent.titles.insert(idx + 1, '')
+		else:
+			_replaceNode(page, target, TabsNode([target, newNode]))
+	elif isinstance(parent, SplitNode) and parent.orientation == orientation:
 		parent.children.insert(idx + 1, newNode)
 		parent.sizes = []
 	else:
@@ -235,18 +309,25 @@ def RemoveNode(page: 'Page', target: LayoutNode) -> bool:
 	if parent is None:
 		return False
 	parent.children.pop(idx)
-	parent.sizes = []
+	if isinstance(parent, TabsNode):
+		if idx < len(parent.titles):
+			parent.titles.pop(idx)
+	else:
+		parent.sizes = []
 	page.root = NormalizeLayout(page.root)
 	return True
 
 def MoveNode(page: 'Page', target: LayoutNode, delta: int) -> bool:
-	""" Moves a node within its split (towards the start for delta < 0). """
+	""" Moves a node within its group (towards the start for delta < 0). """
 	parent, idx = FindParent(page.root, target)
 	newIdx: int = idx + delta
 	if parent is None or not (0 <= newIdx < len(parent.children)):
 		return False
 	parent.children.insert(newIdx, parent.children.pop(idx))
-	if len(parent.sizes) == len(parent.children):
+	if isinstance(parent, TabsNode):
+		parent.FitTitles()
+		parent.titles.insert(newIdx, parent.titles.pop(idx))
+	elif len(parent.sizes) == len(parent.children):
 		parent.sizes.insert(newIdx, parent.sizes.pop(idx))
 	return True
 
@@ -254,6 +335,35 @@ def FlipSplit(page: 'Page', split: SplitNode) -> None:
 	""" Switches a split between side by side and stacked. """
 	split.orientation = 'v' if split.orientation == 'h' else 'h'
 	page.root = NormalizeLayout(page.root)
+
+def ConvertGroup(page: 'Page', group: GroupNode) -> LayoutNode:
+	""" Turns a split into a tab group (same children) and a tab group into a side by side split. The tab titles are
+	dropped when converting to a split. Returns the node that replaced the group (after normalization it may be a
+	group the converted one was merged into). """
+	newGroup: GroupNode
+	if isinstance(group, SplitNode):
+		newGroup = TabsNode(group.children)
+	else:
+		newGroup = SplitNode('h', group.children)
+	_replaceNode(page, group, newGroup)
+	page.root = NormalizeLayout(page.root)
+	if any(node is newGroup for node in IterNodes(page.root)):
+		return newGroup
+	parent, _ = FindParent(page.root, newGroup.children[0]) if newGroup.children else (None, -1)
+	return parent or page.root
+
+def SetTabTitle(page: 'Page', target: LayoutNode, title: str) -> bool:
+	""" Sets the tab title of a node in a tab group ('' -> the default title). """
+	parent, idx = FindParent(page.root, target)
+	if not isinstance(parent, TabsNode):
+		return False
+	parent.FitTitles()
+	parent.titles[idx] = title
+	return True
+
+def GetTabTitle(page: 'Page', target: LayoutNode) -> str:
+	parent, idx = FindParent(page.root, target)
+	return parent.GetTitle(idx) if isinstance(parent, TabsNode) else ''
 
 ##############################################################################
 ################################# Workspace ##################################
@@ -421,7 +531,7 @@ class Workspace:
 			if page.id in seenPages:
 				page.id = MakeNodeID()
 			seenPages.add(page.id)
-		seenNodes: set[str] = set()  # panel and split IDs (they key the table states and the splitter sizes)
+		seenNodes: set[str] = set()  # node IDs (they key the table states, the splitter sizes and the current tabs)
 		for page in self.pages:
 			for node in IterNodes(page.root):
 				if node.id in seenNodes:

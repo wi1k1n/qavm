@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (
 )
 
 from qavm.manager_plugin import PluginManager, SoftwareHandler, UID, QAVMPlugin
-from qavm.manager_workspaces import Workspace, Page, PanelNode, SplitNode, LayoutNode
+from qavm.manager_workspaces import Workspace, Page, PanelNode, SplitNode, TabsNode, LayoutNode
 from qavm.manager_settings import SettingsManager, QAVMGlobalSettings
 from qavm.widget_tiles import TilesWidget
 from qavm.manager_descriptor_data import DescriptorDataManager, DescriptorDataImpl
@@ -298,6 +298,8 @@ class MainWindow(QMainWindow):
 		""" Creates the widget of a layout node; returns it (None if nothing is available) and its default title. """
 		if isinstance(node, PanelNode):
 			return self._createPanelWidget(state, node)
+		if isinstance(node, TabsNode):
+			return self._createTabsWidget(state, node)
 
 		splitter = QSplitter(Qt.Orientation.Horizontal if node.orientation == 'h' else Qt.Orientation.Vertical)
 		splitter.setChildrenCollapsible(False)
@@ -335,6 +337,47 @@ class MainWindow(QMainWindow):
 		splitter.splitterMoved.connect(partial(self._onSplitterMoved, node.id, splitter))
 		return splitter, ' | '.join(t for t in titles if t)
 
+	def _createTabsWidget(self, state: '_ViewsBuildState', node: TabsNode) -> tuple[QWidget | None, str]:
+		""" A tab group: one tab per available child, labeled with its tab title or its default title. The tab bar names
+		the views, so (unlike in a split) they get no caption. """
+		tabs = QTabWidget()
+		tabs.setDocumentMode(True)
+		tabs.setObjectName(f'tabs:{node.id}')
+		titles: list[str] = []
+		childIDs: list[str] = []
+		for childIdx, child in enumerate(node.children):
+			childWidget, childTitle = self._createNodeWidget(state, child)
+			if childWidget is None:
+				continue
+			title: str = node.GetTitle(childIdx) or childTitle or child.id
+			tabs.addTab(childWidget, title)
+			titles.append(title)
+			childIDs.append(child.id)
+		if tabs.count() == 0:
+			tabs.deleteLater()
+			return None, ''
+		if tabs.count() == 1:
+			# The other views are unavailable (e.g. plugin not loaded): show the remaining one as is
+			only: QWidget = tabs.widget(0)
+			tabs.removeTab(0)
+			only.setParent(None)
+			tabs.deleteLater()
+			return only, titles[0]
+
+		currentID: str = self.qavmSettings.GetWorkspaceCurrentTab(self.workspaceUID, node.id)
+		if currentID in childIDs:
+			tabs.setCurrentIndex(childIDs.index(currentID))
+		tabs.currentChanged.connect(partial(self._onInnerTabChanged, node.id, childIDs))
+		return tabs, ' | '.join(titles)
+
+	def _onInnerTabChanged(self, tabsID: str, childIDs: list[str], index: int):
+		""" Remembers the current tab of a tab group (UI state) and follows it with the tags palette. """
+		if 0 <= index < len(childIDs):
+			self.qavmSettings.SetWorkspaceCurrentTab(self.workspaceUID, tabsID, childIDs[index])
+			self._scheduleSettingsSave()
+		if (palette := getattr(self, 'tagsPalette', None)) is not None:
+			palette.OnActiveContextChanged()
+
 	def _wrapWithCaption(self, widget: QWidget, caption: str) -> QWidget:
 		container = QWidget()
 		layout = QVBoxLayout(container)
@@ -348,17 +391,21 @@ class MainWindow(QMainWindow):
 		# Keep the tags palette working: it looks for the software of the current view on the page widget
 		if (swHandler := getattr(widget, 'swHandler', None)) is not None:
 			container.swHandler = swHandler
+		container.qavmContent = widget
 		return container
 
 	def _onSplitterMoved(self, splitID: str, splitter: QSplitter, *_):
 		""" Remembers the sizes the user dragged a split to (UI state, so presets stay untouched). """
 		self.qavmSettings.SetWorkspaceSplitterSizes(self.workspaceUID, splitID, splitter.sizes())
+		self._scheduleSettingsSave()
+
+	def _scheduleSettingsSave(self):
 		if not hasattr(self, '_saveSettingsTimer'):
 			self._saveSettingsTimer = QTimer(self)
 			self._saveSettingsTimer.setSingleShot(True)
 			self._saveSettingsTimer.setInterval(1000)
 			self._saveSettingsTimer.timeout.connect(self.qavmSettings.Save)
-		self._saveSettingsTimer.start()  # debounced: dragging emits many moves
+		self._saveSettingsTimer.start()  # debounced: dragging a splitter emits many moves
 
 	def _createPanelWidget(self, state: '_ViewsBuildState', panel: PanelNode) -> tuple[QWidget | None, str]:
 		sources: list[ViewSource] = [source for source in (self._makeViewSource(panel.kind, viewUID) for viewUID in panel.sources) if source]
@@ -634,6 +681,9 @@ class MainWindow(QMainWindow):
 		toggleAction.setShortcut("Ctrl+T")
 		self.viewMenu.addAction(toggleAction)
 
+		# Follow the view clicked into within a split (see _findActiveSoftwareHandler)
+		QApplication.instance().focusChanged.connect(self._onFocusChanged)
+
 		# Keep the palette's active-context filter in sync with the current tab
 		self.tabsWidget.currentChanged.connect(lambda _idx: self.tagsPalette.OnActiveContextChanged())
 
@@ -643,14 +693,59 @@ class MainWindow(QMainWindow):
 			tabsWidget = getattr(self, 'tabsWidget', None)
 			if tabsWidget is None:
 				return '', ''
-			current = tabsWidget.currentWidget()
-			swHandler = getattr(current, 'swHandler', None)
+			swHandler = self._findActiveSoftwareHandler(tabsWidget.currentWidget())
 			if swHandler is None:
 				return '', ''
 			return swHandler.pluginID, swHandler.GetID()
 		except Exception as e:
 			logger.warning(f"Failed to resolve active tag context: {e}")
 			return '', ''
+
+	def _findActiveSoftwareHandler(self, widget: QWidget | None) -> SoftwareHandler | None:
+		""" The software of the view the user is looking at within a page widget: descends into the current tab of tab
+		groups, and into the views of a split (the one last focused, else the software all its views share). """
+		if widget is None:
+			return None
+		if (swHandler := getattr(widget, 'swHandler', None)) is not None:
+			return swHandler
+		if (content := getattr(widget, 'qavmContent', None)) is not None:  # a caption wrapper
+			return self._findActiveSoftwareHandler(content)
+		if isinstance(widget, QTabWidget):
+			return self._findActiveSoftwareHandler(widget.currentWidget())
+		if isinstance(widget, QSplitter):
+			children: list[QWidget] = [w for w in (widget.widget(i) for i in range(widget.count())) if w is not None]
+			focused: QWidget | None = self._lastFocusedViewWidget()
+			for child in children:
+				if focused is not None and (child is focused or child.isAncestorOf(focused)):
+					return self._findActiveSoftwareHandler(child)
+			handlers = [self._findActiveSoftwareHandler(child) for child in children]
+			if handlers and all(h is handlers[0] for h in handlers):
+				return handlers[0]
+		return None
+
+	def _lastFocusedViewWidget(self) -> QWidget | None:
+		widget: QWidget | None = getattr(self, '_lastFocusedView', None)
+		try:
+			widget.objectName() if widget is not None else None
+			return widget
+		except RuntimeError:
+			return None  # underlying C++ object already deleted
+
+	def _onFocusChanged(self, _old: QWidget | None, new: QWidget | None):
+		""" Remembers the last focused widget within the views (not e.g. the tags palette), so clicking into a view of
+		a split makes the tags palette follow its software. """
+		tabsWidget = getattr(self, 'tabsWidget', None)
+		if new is None or tabsWidget is None:
+			return
+		try:
+			if not tabsWidget.isAncestorOf(new):
+				return
+		except RuntimeError:
+			return
+		before = self._getActiveContext()
+		self._lastFocusedView = new
+		if self._getActiveContext() != before and (palette := getattr(self, 'tagsPalette', None)) is not None:
+			palette.OnActiveContextChanged()
 
 	def _restoreTagsDockState(self):
 		""" Restores the tags palette dock layout (visibility / floating / docked side) and

@@ -285,6 +285,23 @@ class QAVMGlobalSettings(BaseSettings):
 		state['splitter_sizes'] = allSizes
 		self.SetWorkspaceState(wsUID, state)
 
+	def GetWorkspaceCurrentTab(self, wsUID: str, tabsID: str) -> str:
+		""" The node ID of the tab the user last opened in a tab group of the workspace ('' if none). """
+		currentTabs = self.GetWorkspaceState(wsUID).get('current_tabs', {})
+		nodeID = currentTabs.get(tabsID, '') if isinstance(currentTabs, dict) else ''
+		return nodeID if isinstance(nodeID, str) else ''
+
+	def SetWorkspaceCurrentTab(self, wsUID: str, tabsID: str, nodeID: str) -> None:
+		if not wsUID or not tabsID:
+			return
+		state = self.GetWorkspaceState(wsUID)
+		currentTabs = state.get('current_tabs', {})
+		if not isinstance(currentTabs, dict):
+			currentTabs = {}
+		currentTabs[tabsID] = nodeID
+		state['current_tabs'] = currentTabs
+		self.SetWorkspaceState(wsUID, state)
+
 	def GetWorkspaceTableViewState(self, wsUID: str, panelID: str) -> dict[str, Any]:
 		tableViews = self.GetWorkspaceState(wsUID).get('table_views', {})
 		if not isinstance(tableViews, dict):

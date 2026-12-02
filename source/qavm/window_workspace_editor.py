@@ -2,7 +2,7 @@
 Workspace editor: composes a workspace from the views all plugins provide.
 
 Three columns: the available views (plugin > software > view) | the tabs of the workspace, in order | the selected
-tab: its title, color and layout (a tree of views, split side by side or stacked; a view may join several sources,
+tab: its title, color and layout (a tree of views, split side by side or stacked, or grouped as tabs; a view may join several sources,
 e.g. one table of Software A + Software B). The dialog edits a working copy, see WorkspaceManager.CreateEditableCopy /
 CommitEdited: editing a template stores a new user workspace.
 """
@@ -20,9 +20,9 @@ from PyQt6.QtWidgets import (
 
 from qavm.manager_plugin import PluginManager
 from qavm.manager_workspaces import (
-	Workspace, Page, PanelNode, SplitNode, LayoutNode, IterPanels, IterNodes, MakeNodeID, PanelKindOfViewUID,
+	Workspace, Page, PanelNode, SplitNode, TabsNode, GroupNode, LayoutNode, IterNodes, MakeNodeID, PanelKindOfViewUID,
 	GetViewDisplayName, GetPanelDisplayName, GetAvailableViewUIDs, GetAvailableMenuItemUIDs,
-	FindParent, InsertNextTo, RemoveNode, MoveNode, FlipSplit,
+	FindParent, InsertNextTo, RemoveNode, MoveNode, FlipSplit, ConvertGroup, SetTabTitle, GetTabTitle,
 )
 
 import qavm.logs as logs
@@ -202,12 +202,23 @@ class WorkspaceEditorDialog(QDialog):
 		if isinstance(node, PanelNode):
 			text: str = GetPanelDisplayName(node, self.pluginManager)
 			return f'{node.title} [{text}]' if node.title else text
+		if isinstance(node, TabsNode):
+			return f'{len(node.children)} tabs: ' + ' | '.join(
+				f'{node.GetTitle(idx)} [{self._describeNode(child)}]' if node.GetTitle(idx) else self._describeNode(child)
+				for idx, child in enumerate(node.children))
 		orientation: str = 'side by side' if node.orientation == 'h' else 'stacked'
 		return f'{len(node.children)} views {orientation}: ' + ' | '.join(self._describeNode(child) for child in node.children)
 
-	def _defaultPageTitle(self, page: Page) -> str:
-		titles: list[str] = [panel.title or GetPanelDisplayName(panel, self.pluginManager) for panel in IterPanels(page.root) if panel.sources]
+	def _defaultNodeTitle(self, node: LayoutNode) -> str:
+		""" The title derived from the views of a node (as the main window titles a tab without an own title). """
+		if isinstance(node, PanelNode):
+			return (node.title or GetPanelDisplayName(node, self.pluginManager)) if node.sources else ''
+		titles: list[str] = [(node.GetTitle(idx) if isinstance(node, TabsNode) else '') or self._defaultNodeTitle(child)
+							 for idx, child in enumerate(node.children)]
 		return ' | '.join(t for t in titles if t)
+
+	def _defaultPageTitle(self, page: Page) -> str:
+		return self._defaultNodeTitle(page.root)
 
 	def _populatePages(self, selectPageID: str = '', selectNodeID: str = '') -> None:
 		currentID: str = selectPageID or (page.id if (page := self._selectedPage()) else '')
@@ -284,14 +295,14 @@ class WorkspaceEditorDialog(QDialog):
 		layout.addWidget(QLabel('Layout:'))
 		self.layoutTree = QTreeWidget()
 		self.layoutTree.setHeaderHidden(True)
-		self.layoutTree.setToolTip('The views of the tab: split side by side / stacked, and joint views (one table of several softwares)')
+		self.layoutTree.setToolTip('The views of the tab: split side by side / stacked, grouped as tabs, and joint views (one table of several softwares)')
 		self.layoutTree.currentItemChanged.connect(lambda *_: self._onLayoutSelectionChanged())
 		layout.addWidget(self.layoutTree, 1)
 
 		captionRow = QHBoxLayout()
-		captionRow.addWidget(QLabel('View caption:'))
+		self.captionLabel = QLabel('View caption:')
+		captionRow.addWidget(self.captionLabel)
 		self.captionEdit = QLineEdit()
-		self.captionEdit.setToolTip('The title of the selected view (shown above it when the tab is split)')
 		self.captionEdit.textEdited.connect(self._onCaptionEdited)
 		captionRow.addWidget(self.captionEdit, 1)
 		layout.addLayout(captionRow)
@@ -301,24 +312,26 @@ class WorkspaceEditorDialog(QDialog):
 		actions.setVerticalSpacing(4)
 		self.addRightButton = MakeToolButton('Add right', 'Shows the view chosen on the left right of the selected view', lambda: self._addViewNextToSelected('h'))
 		self.addBelowButton = MakeToolButton('Add below', 'Shows the view chosen on the left below the selected view', lambda: self._addViewNextToSelected('v'))
+		self.addTabButton = MakeToolButton('Add as tab', 'Shows the view chosen on the left as a tab next to the selected view (in its place, the views are switched by tabs)', lambda: self._addViewNextToSelected(TabsNode.TYPE))
 		self.joinButton = MakeToolButton('Join', 'Adds the view chosen on the left to the selected table / tiles view: one view showing several softwares', self._joinIntoSelected)
 		self.replaceViewButton = MakeToolButton('Replace', 'Replaces the selected view with the view chosen on the left', self._replaceSelectedView)
-		self.earlierButton = MakeToolButton('Earlier', 'Moves the selected view left / up', lambda: self._moveSelectedNode(-1))
-		self.laterButton = MakeToolButton('Later', 'Moves the selected view right / down', lambda: self._moveSelectedNode(+1))
+		self.earlierButton = MakeToolButton('Earlier', 'Moves the selected view left / up, or the selected tab earlier', lambda: self._moveSelectedNode(-1))
+		self.laterButton = MakeToolButton('Later', 'Moves the selected view right / down, or the selected tab later', lambda: self._moveSelectedNode(+1))
 		self.flipButton = MakeToolButton('Flip', 'Switches the split between side by side and stacked', self._flipSelectedSplit)
+		self.convertButton = MakeToolButton('As tabs', 'Shows the views of the split as tabs', self._convertSelectedGroup)
 		self.removeViewButton = MakeToolButton('Remove', 'Removes the selected view from the tab', self._removeSelectedNode)
 		hintStyle: str = 'color: gray;'
 		withChosen = QLabel('With the view chosen on the left:')
 		withChosen.setStyleSheet(hintStyle)
 		withSelected = QLabel('The selected view:')
 		withSelected.setStyleSheet(hintStyle)
-		actions.addWidget(withChosen, 0, 0, 1, 4)
-		for col, button in enumerate((self.addRightButton, self.addBelowButton, self.joinButton, self.replaceViewButton)):
+		actions.addWidget(withChosen, 0, 0, 1, 5)
+		for col, button in enumerate((self.addRightButton, self.addBelowButton, self.addTabButton, self.joinButton, self.replaceViewButton)):
 			actions.addWidget(button, 1, col)
-		actions.addWidget(withSelected, 2, 0, 1, 4)
-		for col, button in enumerate((self.earlierButton, self.laterButton, self.flipButton, self.removeViewButton)):
+		actions.addWidget(withSelected, 2, 0, 1, 5)
+		for col, button in enumerate((self.earlierButton, self.laterButton, self.flipButton, self.convertButton, self.removeViewButton)):
 			actions.addWidget(button, 3, col)
-		actions.setColumnStretch(4, 1)
+		actions.setColumnStretch(5, 1)
 		layout.addLayout(actions)
 		return self.pageGroup
 
@@ -376,7 +389,15 @@ class WorkspaceEditorDialog(QDialog):
 			if len(node.sources) > 1:
 				name = f'Joint: {name}'
 			return f'"{node.title}"  {name}' if node.title else name
+		if isinstance(node, TabsNode):
+			return 'Tabs'
 		return 'Side by side' if node.orientation == 'h' else 'Stacked'
+
+	def _layoutItemText(self, page: Page, node: LayoutNode) -> str:
+		""" The text of a layout tree item: the node, prefixed by its tab title if it is a tab with an own title. """
+		text: str = self._describeLayoutNode(node)
+		tabTitle: str = GetTabTitle(page, node)
+		return f'[tab "{tabTitle}"]  {text}' if tabTitle else text
 
 	def _populateLayoutTree(self, selectNodeID: str = '') -> None:
 		page: Optional[Page] = self._selectedPage()
@@ -395,8 +416,8 @@ class WorkspaceEditorDialog(QDialog):
 					found.append(item)
 				return item
 			def addNode(node: LayoutNode, parentItem: QTreeWidgetItem | None) -> QTreeWidgetItem:
-				item = addItem(self._describeLayoutNode(node), node.id, parentItem)
-				if isinstance(node, SplitNode):
+				item = addItem(self._layoutItemText(page, node), node.id, parentItem)
+				if isinstance(node, (SplitNode, TabsNode)):
 					for child in node.children:
 						addNode(child, item)
 				elif len(node.sources) > 1:  # joint view: its sources
@@ -424,13 +445,33 @@ class WorkspaceEditorDialog(QDialog):
 	def _selectedNode(self) -> Optional[LayoutNode]:
 		return self._selectedLayoutItem()[0]
 
+	def _selectedTabOf(self) -> tuple[Optional[Page], Optional[LayoutNode], Optional[TabsNode]]:
+		""" The selected page and node, and the tab group the node is a tab of (None if it isn't one, or if a source of
+		a joint view is selected). """
+		page: Optional[Page] = self._selectedPage()
+		node, sourceIdx = self._selectedLayoutItem()
+		if page is None or node is None or sourceIdx >= 0:
+			return page, node, None
+		parent, _ = FindParent(page.root, node)
+		return page, node, parent if isinstance(parent, TabsNode) else None
+
 	def _onLayoutSelectionChanged(self) -> None:
-		node: Optional[LayoutNode] = self._selectedNode()
-		isPanel: bool = isinstance(node, PanelNode)
+		page, node, tabs = self._selectedTabOf()
 		self._updatingForm = True
-		self.captionEdit.setEnabled(isPanel)
-		self.captionEdit.setText(node.title if isPanel else '')
-		self.captionEdit.setPlaceholderText(GetPanelDisplayName(node, self.pluginManager) if isPanel and node.sources else '')
+		if tabs is not None and page is not None and node is not None:
+			# A tab: its tab title (wins over the view caption, which stays the fallback)
+			self.captionLabel.setText('Tab title:')
+			self.captionEdit.setToolTip('The title of the selected tab ("" -> the caption / name of its views)')
+			self.captionEdit.setEnabled(True)
+			self.captionEdit.setText(GetTabTitle(page, node))
+			self.captionEdit.setPlaceholderText(self._defaultNodeTitle(node))
+		else:
+			isPanel: bool = isinstance(node, PanelNode)
+			self.captionLabel.setText('View caption:')
+			self.captionEdit.setToolTip('The title of the selected view (shown above it when the tab is split)')
+			self.captionEdit.setEnabled(isPanel)
+			self.captionEdit.setText(node.title if isPanel else '')
+			self.captionEdit.setPlaceholderText(GetPanelDisplayName(node, self.pluginManager) if isPanel and node.sources else '')
 		self._updatingForm = False
 		self._updateButtons()
 
@@ -498,10 +539,29 @@ class WorkspaceEditorDialog(QDialog):
 		node: Optional[LayoutNode] = self._selectedNode()
 		if page is None or node is None:
 			return
-		split: Optional[SplitNode] = node if isinstance(node, SplitNode) else FindParent(page.root, node)[0]
-		if split is not None:
+		split = node if isinstance(node, SplitNode) else FindParent(page.root, node)[0]
+		if isinstance(split, SplitNode):
 			FlipSplit(page, split)
 			self._afterLayoutEdit(page, node.id)
+
+	def _targetGroup(self, page: Optional[Page], node: Optional[LayoutNode]) -> Optional[GroupNode]:
+		""" The group (split / tab group) the group actions apply to: the selected one, else the one containing the
+		selected view. """
+		if page is None or node is None:
+			return None
+		if isinstance(node, (SplitNode, TabsNode)):
+			return node
+		return FindParent(page.root, node)[0]
+
+	def _convertSelectedGroup(self) -> None:
+		""" Shows the views of the split as tabs, or the tabs side by side. """
+		page: Optional[Page] = self._selectedPage()
+		node, sourceIdx = self._selectedLayoutItem()
+		group: Optional[GroupNode] = self._targetGroup(page, node) if sourceIdx < 0 else None
+		if page is None or node is None or group is None:
+			return
+		result: LayoutNode = ConvertGroup(page, group)
+		self._afterLayoutEdit(page, result.id if node is group else node.id)
 
 	def _removeSelectedNode(self) -> None:
 		page: Optional[Page] = self._selectedPage()
@@ -517,14 +577,20 @@ class WorkspaceEditorDialog(QDialog):
 			self._afterLayoutEdit(page, parent.id if parent is not None else '')
 
 	def _onCaptionEdited(self, text: str) -> None:
-		node: Optional[LayoutNode] = self._selectedNode()
-		page: Optional[Page] = self._selectedPage()
-		if self._updatingForm or not isinstance(node, PanelNode) or page is None:
+		if self._updatingForm:
 			return
-		node.title = text.strip()
+		page, node, tabs = self._selectedTabOf()
+		if page is None or node is None:
+			return
+		if tabs is not None:
+			SetTabTitle(page, node, text.strip())
+		elif isinstance(node, PanelNode):
+			node.title = text.strip()
+		else:
+			return
 		for item in self.layoutTree.findItems('', Qt.MatchFlag.MatchContains | Qt.MatchFlag.MatchRecursive):
 			if item.data(0, ROLE_UID) == node.id:
-				item.setText(0, self._describeLayoutNode(node))
+				item.setText(0, self._layoutItemText(page, node))
 		self._refreshSelectedPageItem()
 
 	def _updateButtons(self) -> None:
@@ -542,6 +608,7 @@ class WorkspaceEditorDialog(QDialog):
 		parent, idx = FindParent(page.root, node) if page is not None and node is not None else (None, -1)
 		self.addRightButton.setEnabled(hasView and node is not None)
 		self.addBelowButton.setEnabled(hasView and node is not None)
+		self.addTabButton.setEnabled(hasView and node is not None)
 		self.joinButton.setEnabled(self._canJoin(node, viewUID, kind))
 		self.replaceViewButton.setEnabled(hasView and isinstance(node, PanelNode) and (not isSource or (kind == node.kind and viewUID not in node.sources)))
 		if isSource:
@@ -552,7 +619,15 @@ class WorkspaceEditorDialog(QDialog):
 			self.earlierButton.setEnabled(parent is not None and idx > 0)
 			self.laterButton.setEnabled(parent is not None and idx < len(parent.children) - 1)
 			self.removeViewButton.setEnabled(parent is not None)
-		self.flipButton.setEnabled(not isSource and (isinstance(node, SplitNode) or parent is not None))
+		self.flipButton.setEnabled(not isSource and (isinstance(node, SplitNode) or isinstance(parent, SplitNode)))
+		group: Optional[GroupNode] = None if isSource else self._targetGroup(page, node)
+		self.convertButton.setEnabled(group is not None)
+		if isinstance(group, TabsNode):
+			self.convertButton.setText('As split')
+			self.convertButton.setToolTip('Shows the tabs side by side')
+		else:
+			self.convertButton.setText('As tabs')
+			self.convertButton.setToolTip('Shows the views of the split as tabs')
 
 	# ######################################################################
 	# ################################ Menus ###############################
